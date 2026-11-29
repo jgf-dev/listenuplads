@@ -1,0 +1,17 @@
+{
+  "tasteLearning": true,
+  "permissions": {
+    "allow": [
+      "Shell(ls -la .commandcode 2>/dev/null; echo \"---\"; ls -la .commandcode/commands 2>/dev/null; echo \"--- home ---\"; ls -la ~/.commandcode 2>/dev/null; echo \"--- home commands ---\"; ls -la ~/.commandcode/commands 2>/dev/null)",
+      "Shell(find .commandcode ~/.commandcode/taste ~/.commandcode/skills -maxdepth 3 -type f 2>/dev/null | head -50; echo \"---contents---\"; cat .commandcode/taste/taste.md 2>/dev/null; cat .commandcode/settings.json)",
+      "Shell(command-code:*)",
+      "Shell(script:*)",
+      "Shell(kill 1567912 2>/dev/null; sleep 1; printf '\\r' | script -qec \"command-code learn-taste\" /dev/null 2>&1)",
+      "Shell(kill 1571625 2>/dev/null; sleep 1; ( sleep 3; printf '\\r'; sleep 4; printf '\\r'; sleep 4; printf '\\r'; sleep 180 ) | script -qec \"command-code learn-taste\" /dev/null 2>&1)",
+      "Shell(echo \"=== project ===\"; wc -c .commandcode/taste/taste.md 2>/dev/null; cat .commandcode/taste/taste.md 2>/dev/null; echo \"=== global ===\"; wc -c ~/.commandcode/taste/taste.md 2>/dev/null; cat ~/.commandcode/taste/taste.md 2>/dev/null)",
+      "Shell(find:*)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
