@@ -3,7 +3,7 @@
 // Storybook-only fallbacks live in css-fallback.mjs.
 
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ls } from "./common.mjs";
 
 // Parse @font-face blocks from `cssPath` -> resolve url() paths relative to
@@ -49,9 +49,20 @@ export function extractFonts(cssPath, srcDir, { fontsOut, roots }) {
       const src = resolve(srcDir, u.replace(/^\.\//, ""));
       const real = realOf(src);
       if (!real || !insideRoots(real)) continue;
-      const name = basename(src);
+      const base = basename(src);
+      const ext = extname(base);
+      const stem = base.slice(0, base.length - ext.length);
       mkdirSync(fontsOut, { recursive: true });
-      cpSync(real, join(fontsOut, name));
+      const srcBytes = readFileSync(real);
+      let name = base;
+      let dest = join(fontsOut, name);
+      let n = 2;
+      while (existsSync(dest)) {
+        if (readFileSync(dest).equals(srcBytes)) break;
+        name = `${stem}-${n++}${ext}`;
+        dest = join(fontsOut, name);
+      }
+      if (!existsSync(dest)) cpSync(real, dest);
       rewritten = rewritten.split(u).join(`./${name}`);
     }
     rules.push(`@font-face{${rewritten}}`);

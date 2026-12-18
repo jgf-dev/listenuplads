@@ -26,3 +26,10 @@ jobs:
           run-install: true
       - name: Verify Vite+
         run: vp --version
+      - name: Setup Bun
+        uses: astral/setup-uv
+        with:
+          cache: true
+          run-install: true
+      - name: Ceck Bun
+        run: bun --version
