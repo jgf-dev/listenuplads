@@ -3,14 +3,14 @@
 // Storybook-only fallbacks live in css-fallback.mjs.
 
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ls } from "./common.mjs";
 
 // Parse @font-face blocks from `cssPath` -> resolve url() paths relative to
 // `srcDir` -> copy .woff2/.woff/.ttf/.otf to fonts/ -> return rewritten rules.
 // `roots` bounds the resolved path so a `url(../../etc/passwd)` can't escape -
 // one or more directories the font file may legitimately be under.
-export function extractFonts(cssPath, srcDir, { fontsOut, roots }) {
+export function extractFonts(cssPath, srcDir, { fontsOut, roots, urlMap }) {
   // Bounds and targets are REALPATHED (a font-named symlink inside the
   // workspace pointing outside must not smuggle an arbitrary file into the
   // uploadable fonts/ - same containment rule as cfg.extraFonts), and the
@@ -49,9 +49,21 @@ export function extractFonts(cssPath, srcDir, { fontsOut, roots }) {
       const src = resolve(srcDir, u.replace(/^\.\//, ""));
       const real = realOf(src);
       if (!real || !insideRoots(real)) continue;
-      const name = basename(src);
+      const base = basename(src);
+      const ext = extname(base);
+      const stem = base.slice(0, base.length - ext.length);
       mkdirSync(fontsOut, { recursive: true });
-      cpSync(real, join(fontsOut, name));
+      const srcBytes = readFileSync(real);
+      let name = base;
+      let dest = join(fontsOut, name);
+      let n = 2;
+      while (existsSync(dest)) {
+        if (readFileSync(dest).equals(srcBytes)) break;
+        name = `${stem}-${n++}${ext}`;
+        dest = join(fontsOut, name);
+      }
+      if (!existsSync(dest)) writeFileSync(dest, srcBytes);
+      urlMap?.set(u, name);
       rewritten = rewritten.split(u).join(`./${name}`);
     }
     rules.push(`@font-face{${rewritten}}`);
@@ -112,7 +124,7 @@ export function copyTokens({ tokensPkg, tokensGlob, nodeModules, out }) {
 // extractFonts made (matched by basename, same flattening); drop any face
 // still referencing an unresolvable relative url (a dead src is worse than
 // no face - and it recurs as an app-side error on every compile).
-export function rewriteBundleFontFaces({ out, bundleCss }) {
+export function rewriteBundleFontFaces({ out, bundleCss, urlMap }) {
   const p = bundleCss ?? join(out, "_ds_bundle.css");
   let css;
   try {
@@ -128,13 +140,14 @@ export function rewriteBundleFontFaces({ out, bundleCss }) {
     for (const m of block.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)) {
       const u = m[1];
       if (/^(?:https?:|data:|\.\/fonts\/)/.test(u)) continue;
-      const name = basename(u.split(/[?#]/)[0]);
+      const uClean = u.split(/[?#]/)[0];
+      const name = urlMap?.get(u) ?? urlMap?.get(uClean) ?? basename(uClean);
       if (existsSync(join(out, "fonts", name))) {
         b = b.split(u).join(`./fonts/${name}`);
         rewrote++;
       }
     }
-    if (/url\(\s*['"]?(?!https?:|data:|\.\/fonts\/)/i.test(b)) {
+    if (/url\(\s*['"]?(?!['"]|https?:|data:|\.\/fonts\/)/i.test(b)) {
       dropped++;
       return "/* @ds-font-face-dropped: unresolvable src */";
     }
