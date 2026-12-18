@@ -26,10 +26,7 @@ jobs:
           run-install: true
       - name: Verify Vite+
         run: vp --version
-      - name: Setup Bun
-        uses: astral/setup-uv
-        with:
-          cache: true
-          run-install: true
-      - name: Ceck Bun
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Verify Bun
         run: bun --version
