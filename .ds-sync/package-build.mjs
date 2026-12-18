@@ -535,8 +535,13 @@ if (!existsSync(bundleCss)) {
 const fontRoots = sbFallback ? [PKG_DIR, src.sbStatic] : [PKG_DIR];
 
 const fontsOut = join(OUT, "fonts");
+const bundleFontUrlMap = new Map();
 const fontRules = [
-  ...extractFonts(bundleCss, bundleCssSrcDir, { fontsOut, roots: fontRoots }),
+  ...extractFonts(bundleCss, bundleCssSrcDir, {
+    fontsOut,
+    roots: fontRoots,
+    urlMap: bundleFontUrlMap,
+  }),
   ...(explicitCss
     ? extractFonts(explicitCss, dirname(explicitCss), { fontsOut, roots: PKG_DIR })
     : []),
@@ -1130,7 +1135,7 @@ writeFileSync(
 
 emitReviewPage({ OUT, components });
 
-rewriteBundleFontFaces({ out: OUT, bundleCss });
+rewriteBundleFontFaces({ out: OUT, bundleCss, urlMap: bundleFontUrlMap });
 writeStylesCss({ out: OUT, tokenFiles, bundleCss, fontRules, remoteImports: remoteStyleImports });
 
 stampHeader(bundleJs, { namespace: GLOBAL, components, inlinedExternals });
