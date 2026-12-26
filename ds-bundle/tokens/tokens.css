@@ -1,0 +1,61 @@
+:root {
+  --token-bg-app: #0a070f;
+  --token-bg-card: #15101f;
+  --token-bg-elevated: #201830;
+  --token-border-subtle: #2d2342;
+  --token-border-accent: rgba(216, 180, 254, 0.3);
+  --token-border-warmth: rgba(251, 191, 36, 0.3);
+  --token-text-primary: #f5eef8;
+  --token-text-secondary: #b3a5c4;
+  --token-text-muted: #7b6f8e;
+  --token-text-on-accent: #1b0f22;
+  --token-accent-primary: #d8b4fe;
+  --token-accent-secondary: #ff6ea9;
+  --token-accent-warmth: #fbbf24;
+  --token-success: #7ee2b8;
+  --token-error: #ff9db8;
+  --token-focus: #d8b4fe;
+
+  /* Dynamic player accent: lavender in play mode, amber in Aftercare mode.
+     Registered as a real <color> in player.css via @property so the
+     aftercare toggle can crossfade it (250–400ms, shared ease). */
+  --token-accent-dynamic: #d8b4fe;
+
+  --token-font-sans: Outfit, Inter, system-ui, -apple-system, sans-serif;
+  --token-font-display: "Fraunces", Georgia, serif;
+  --token-font-mono: ui-monospace, "JetBrains Mono", monospace;
+
+  --token-text-xs: 12px;
+  --token-text-chip: clamp(13px, 3.6vw, 14px);
+  --token-text-sm: 14px;
+  --token-text-md: 16px;
+  --token-text-lg: 20px;
+  --token-text-xl: 28px;
+  --token-leading-tight: 1.2;
+  --token-leading-body: 1.45;
+
+  --token-space-1: 4px;
+  --token-space-2: 8px;
+  --token-space-3: 12px;
+  --token-space-4: 16px;
+  --token-space-5: 20px;
+  --token-space-6: 24px;
+  --token-space-8: 32px;
+  --token-space-10: 40px;
+  --token-space-12: 48px;
+  --token-space-16: 64px;
+
+  --token-radius-sm: 6px;
+  --token-radius-md: 10px;
+  --token-radius-lg: 16px;
+  --token-radius-xl: 24px;
+  --token-radius-full: 9999px;
+
+  --token-dur-fast: 150ms;
+  --token-dur-normal: 250ms;
+  --token-dur-slow: 400ms;
+  --token-ease-default: cubic-bezier(0.16, 1, 0.3, 1);
+  --token-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --token-touch-min: 44px;
+}
