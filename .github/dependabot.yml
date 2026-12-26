@@ -5,19 +5,22 @@ updates:
     schedule:
       interval: weekly
     groups:
-      bun-depedencies:
-        patterns: '*'
+      bun-dependencies:
+        patterns:
+          - "*"
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
     groups:
-      uv-depedencies:
-        patterns: '*'
+      uv-dependencies:
+        patterns:
+          - "*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     groups:
-      actions-depedencies:
-        patterns: '*'
+      actions-dependencies:
+        patterns:
+          - "*"
