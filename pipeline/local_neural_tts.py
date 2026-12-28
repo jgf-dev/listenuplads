@@ -285,6 +285,19 @@ def _split_speaker_utterance(line: str, current_speaker: str) -> Tuple[str, str,
     return current_speaker, line, False
 
 
+def _should_skip_transcript_line(line: str, in_metadata_block: bool) -> Tuple[bool, bool]:
+    """Returns (skip_line, next_in_metadata_block) for empty/comment/header/directive lines."""
+    if not line or line.startswith("<!--"):
+        return True, in_metadata_block
+    if line.startswith("#"):
+        return True, _next_metadata_state(line, in_metadata_block)
+    if in_metadata_block:
+        return True, True
+    if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
+        return True, False
+    return False, False
+
+
 def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]]:
     """Parses isolated transcript lines into (speaker, cleaned_text, pause_sec) turns."""
     turns: List[Tuple[str, str, float]] = []
@@ -293,14 +306,8 @@ def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]
 
     for raw_line in transcript_body.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("<!--"):
-            continue
-        if line.startswith("#"):
-            in_metadata_block = _next_metadata_state(line, in_metadata_block)
-            continue
-        if in_metadata_block:
-            continue
-        if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
+        skip_meta, in_metadata_block = _should_skip_transcript_line(line, in_metadata_block)
+        if skip_meta:
             continue
 
         bracketed_sp = _extract_bracketed_speaker(line)

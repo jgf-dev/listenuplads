@@ -161,6 +161,32 @@ class AudioPipelineOrchestrator:
 
         return ["\n".join(c) for c in chunks]
 
+    @staticmethod
+    def _build_gemini_prompt(scene: SceneSpec, chunk_transcript: str) -> str:
+        if "# SYSTEM PREAMBLE" in chunk_transcript:
+            return chunk_transcript
+        char_lines = [
+            f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
+            for name, info in scene.characters.items()
+        ]
+        return (
+            "# SYSTEM PREAMBLE: Synthesize speech ONLY for the transcripts under the #### TRANSCRIPT headers. "
+            "Do NOT read aloud the section titles, scene descriptions, actor names, or director notes.\n\n"
+            f"# AUDIO PROFILE: {scene.title}\n\n"
+            f"### THE SCENE: {scene.setting}\n\n"
+            f"### DIRECTOR'S NOTES\n"
+            f"Style:\n{chr(10).join(char_lines)}\nPace: Natural, intimate\n\n"
+            f"#### TRANSCRIPT\n{chunk_transcript}\n"
+        )
+
+    @staticmethod
+    def _first_fish_audio_ref(scene: SceneSpec) -> Optional[str]:
+        for char_info in scene.characters.values():
+            ref_id = char_info.get("fish_audio_ref_id")
+            if ref_id:
+                return ref_id
+        return None
+
     def render_part(
         self,
         part_idx: int,
@@ -172,27 +198,10 @@ class AudioPipelineOrchestrator:
     ) -> Tuple[str, Optional[str]]:
         """Renders an individual audio chunk using the selected provider."""
         part_wav = str(scene_dir / f"part_{part_idx:02d}.wav")
-        next_interaction_id = None
 
         if provider == "gemini_tts" and getattr(self.gemini_tts, "_client", None):
             logger.info("Synthesizing chunk %d with Gemini TTS...", part_idx)
-            if "# SYSTEM PREAMBLE" not in chunk_transcript:
-                char_lines = [
-                    f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
-                    for name, info in scene.characters.items()
-                ]
-                prompt_content = (
-                    "# SYSTEM PREAMBLE: Synthesize speech ONLY for the transcripts under the #### TRANSCRIPT headers. "
-                    "Do NOT read aloud the section titles, scene descriptions, actor names, or director notes.\n\n"
-                    f"# AUDIO PROFILE: {scene.title}\n\n"
-                    f"### THE SCENE: {scene.setting}\n\n"
-                    f"### DIRECTOR'S NOTES\n"
-                    f"Style:\n{chr(10).join(char_lines)}\nPace: Natural, intimate\n\n"
-                    f"#### TRANSCRIPT\n{chunk_transcript}\n"
-                )
-            else:
-                prompt_content = chunk_transcript
-
+            prompt_content = self._build_gemini_prompt(scene, chunk_transcript)
             try:
                 _, next_interaction_id = self.gemini_tts.synthesize(
                     prompt_content=prompt_content,
@@ -205,15 +214,10 @@ class AudioPipelineOrchestrator:
 
         elif provider == "fish_audio" and self.fish_audio.api_key:
             logger.info("Synthesizing chunk %d with Fish Audio...", part_idx)
-            ref_id = None
-            for char_info in scene.characters.values():
-                ref_id = char_info.get("fish_audio_ref_id")
-                if ref_id:
-                    break
             self.fish_audio.synthesize(
                 text=chunk_transcript,
                 output_path=part_wav,
-                reference_id=ref_id,
+                reference_id=self._first_fish_audio_ref(scene),
                 audio_format="wav",
             )
             return part_wav, None
