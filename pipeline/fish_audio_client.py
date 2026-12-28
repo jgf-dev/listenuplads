@@ -14,7 +14,7 @@ import logging
 import os
 import pathlib
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 import urllib.error
 import urllib.request
 
@@ -51,6 +51,7 @@ class FishAudioClient:
         latency: str = "normal",
         retries: int = 3,
         backoff_sec: float = 2.0,
+        known_speakers: Optional[Iterable[str]] = None,
     ) -> bytes:
         """Synthesizes text into audio bytes and optionally saves to output_path.
         
@@ -65,6 +66,7 @@ class FishAudioClient:
             latency: Latency mode ('balanced' or 'normal').
             retries: Number of retry attempts.
             backoff_sec: Exponential backoff delay.
+            known_speakers: Optional established speaker names for transcript stripping.
             
         Returns:
             Raw audio bytes.
@@ -74,7 +76,14 @@ class FishAudioClient:
         except (ImportError, ValueError):
             from local_neural_tts import extract_clean_spoken_text
 
-        clean_text = extract_clean_spoken_text(text) or text
+        clean_text = (
+            extract_clean_spoken_text(
+                text,
+                known_speakers=known_speakers,
+                require_transcript_context=True,
+            )
+            or text
+        )
         chosen_model = model or self.default_model
         endpoint = f"{self.base_url}/tts"
 

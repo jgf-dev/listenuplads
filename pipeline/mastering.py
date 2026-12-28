@@ -113,7 +113,7 @@ def stitch_parts(
 
     concat_str = "".join(padded_tags)
     concat_stage = f"{concat_str}concat=n={len(part_wavs)}:v=0:a=1[outa]"
-    filter_complex = ";".join(pad_filters + [concat_stage]) if pad_filters else concat_stage
+    filter_complex = ";".join([*pad_filters, concat_stage]) if pad_filters else concat_stage
 
     tmp_concat = output_wav + ".tmp_concat.wav"
     cmd = ["ffmpeg", "-y"] + inputs + ["-filter_complex", filter_complex, "-map", "[outa]", tmp_concat]

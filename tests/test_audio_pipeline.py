@@ -425,13 +425,288 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
             characters={"Julian": {"voice": "Algenib", "profile": "Grounded"}},
             transcript="Julian: Testing missing engine.",
         )
-        with patch("local_neural_tts.synthesize_speech_local", side_effect=LocalTTSUnavailableError("missing")):
-            with self.assertRaises(LocalTTSUnavailableError) as ctx:
-                orchestrator.render_part(
-                    1, scene, "Julian: Testing missing engine.", "fish_audio", self.work_dir / "orch_err"
-                )
+        with (
+            patch("local_neural_tts.synthesize_speech_local", side_effect=LocalTTSUnavailableError("missing")),
+            self.assertRaises(LocalTTSUnavailableError) as ctx,
+        ):
+            orchestrator.render_part(
+                1, scene, "Julian: Testing missing engine.", "fish_audio", self.work_dir / "orch_err"
+            )
         self.assertIn("scene_no_engine", str(ctx.exception))
         self.assertIn("no local TTS engine", str(ctx.exception))
+
+    def test_fish_audio_preserves_plain_prose_before_colon(self):
+        captured_payloads = []
+
+        class _FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return b"WAVDATA"
+
+        def _fake_urlopen(req, timeout=90.0):
+            del timeout
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResponse()
+
+        client = FishAudioClient(api_key="test-key")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            client.synthesize("Remember this: bring your coat.")
+            client.synthesize("Warning: stay back.")
+            client.synthesize(
+                "Julian: [sighs] Remember this: bring your coat.",
+                known_speakers=["Julian"],
+            )
+
+        self.assertEqual(captured_payloads[0]["text"], "Remember this: bring your coat.")
+        self.assertEqual(captured_payloads[1]["text"], "Warning: stay back.")
+        self.assertEqual(captured_payloads[2]["text"], "Remember this: bring your coat.")
+
+    def test_local_neural_tts_parses_inline_bracketed_speaker_tags(self):
+        transcript = "[A] Hello.\n[B] Good morning.\n[tight] Stay right there."
+        speakers, turns = parse_dialogue_turns(transcript)
+        self.assertEqual(set(speakers.keys()), {"A", "B"})
+        self.assertEqual(
+            [(sp, txt) for sp, txt, _ in turns],
+            [("A", "Hello."), ("B", "Good morning."), ("B", "Stay right there.")],
+        )
+
+    def test_local_neural_tts_keeps_fallback_voice_stable_across_chunks(self):
+        chunk1 = (
+            "# AUDIO PROFILE: Scene\n"
+            "### DIRECTOR'S NOTES\n"
+            "- A (Voice: Algenib): Lead\n"
+            "- B (Voice: Puck): Partner\n"
+            "#### TRANSCRIPT\n"
+            "Narrator: Opening line.\n"
+            "A: Hello.\n"
+        )
+        chunk2 = (
+            "# AUDIO PROFILE: Scene\n"
+            "### DIRECTOR'S NOTES\n"
+            "- A (Voice: Algenib): Lead\n"
+            "- B (Voice: Puck): Partner\n"
+            "#### TRANSCRIPT\n"
+            "B: Reply.\n"
+            "Narrator: Closing line.\n"
+        )
+        sp1, _ = parse_dialogue_turns(chunk1)
+        sp2, _ = parse_dialogue_turns(chunk2)
+        self.assertEqual(sp1["Narrator"], sp2["Narrator"])
+        self.assertNotIn(sp1["Narrator"], (sp1["A"], sp2["B"]))
+
+    def test_kokoro_subprocess_inherits_caller_hf_home(self):
+        import local_neural_tts
+
+        captured_envs = []
+
+        class _FakeProc:
+            returncode = 0
+            stderr = ""
+
+        def _fake_run(*_args, **kwargs):
+            captured_envs.append(kwargs["env"])
+            return _FakeProc()
+
+        out_wav = str(self.work_dir / "kokoro_out.wav")
+        with open(out_wav, "wb") as f:
+            f.write(b"0" * 3000)
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "HF_HOME"}
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch("local_neural_tts.subprocess.run", side_effect=_fake_run),
+        ):
+            ok = local_neural_tts._synthesize_with_kokoro_subprocess(
+                sys.executable, {"Narrator": "am_puck"}, [("Narrator", "Hi", 0.2)], out_wav
+            )
+        self.assertTrue(ok)
+        self.assertNotIn("HF_HOME", captured_envs[0])
+
+    def test_piper_pitch_presets_independent_of_speaker_order(self):
+        import local_neural_tts
+
+        self.assertEqual(
+            local_neural_tts._speaker_pitch_for_voice("am_puck"),
+            local_neural_tts._speaker_pitch_for_voice("am_puck"),
+        )
+        p1 = local_neural_tts._speaker_pitch_for_voice("am_puck")
+        p2 = local_neural_tts._speaker_pitch_for_voice("am_echo")
+        self.assertEqual(p1, 1.0)
+        self.assertNotEqual(p1, p2)
+
+    def test_piper_rejects_incomplete_turn_and_falls_back_on_error(self):
+        import local_neural_tts
+
+        piper_bin = str(self.work_dir / "fake_piper")
+        pathlib.Path(piper_bin).write_text("#!/bin/sh\n", encoding="utf-8")
+        voice_dir = self.work_dir / "piper_voices"
+        voice_dir.mkdir(exist_ok=True)
+        (voice_dir / "en_US-ryan-high.onnx").write_bytes(b"onnx")
+
+        call_count = {"n": 0}
+
+        class _ProcRes:
+            def __init__(self, rc, stderr=""):
+                self.returncode = rc
+                self.stderr = stderr
+
+        def _fake_piper_run(cmd, **_kwargs):
+            if cmd[0] == piper_bin:
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    out_idx = cmd.index("--output_file") + 1
+                    pathlib.Path(cmd[out_idx]).write_bytes(b"RIFF" + b"0" * 2500)
+                    return _ProcRes(0)
+                return _ProcRes(1, "boom")
+            return _ProcRes(0)
+
+        out_wav = str(self.work_dir / "piper_partial.wav")
+        with (
+            patch.object(local_neural_tts, "PIPER_BIN_CANDIDATES", [piper_bin]),
+            patch.object(local_neural_tts, "PIPER_VOICE_DIR", voice_dir),
+            patch("local_neural_tts.subprocess.run", side_effect=_fake_piper_run),
+        ):
+            ok = local_neural_tts._synthesize_with_piper(
+                {"A": "am_puck", "B": "am_onyx"},
+                [("A", "First", 0.2), ("B", "Second", 0.2)],
+                out_wav,
+            )
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(out_wav))
+
+        # Timeout in Piper with prefer_fast=True must fall through to Kokoro
+        with (
+            patch.object(local_neural_tts, "PIPER_BIN_CANDIDATES", [piper_bin]),
+            patch.object(local_neural_tts, "PIPER_VOICE_DIR", voice_dir),
+            patch(
+                "local_neural_tts.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="piper", timeout=60),
+            ),
+            patch("local_neural_tts._find_kokoro_python", return_value="/fake/python"),
+            patch("local_neural_tts._synthesize_with_kokoro_subprocess", return_value=True) as mock_kokoro,
+        ):
+            res = local_neural_tts.synthesize_speech_local(
+                "A: Hello.", str(self.work_dir / "fallback.wav"), prefer_fast=True
+            )
+        self.assertTrue(res.endswith("fallback.wav"))
+        self.assertEqual(mock_kokoro.call_count, 1)
+
+    def test_pilot_and_sync_invalidate_legacy_cache_and_write_atomically(self):
+        import produce_pilot_deliverables as ppd
+        import sync_public_audio as spa
+
+        # 1. Legacy sine-wave part without speech-v1 marker is regenerated
+        part_wav = self.work_dir / "legacy_part.wav"
+        part_wav.write_bytes(b"SINE" * 500)  # 2000 bytes, no marker
+
+        client = GeminiTTSClient()
+        client._client = None
+
+        def _fake_synth(_prompt, tmp_out, **_kwargs):
+            pathlib.Path(tmp_out).write_bytes(b"SPEECH" * 400)
+            return tmp_out
+
+        with patch("produce_pilot_deliverables.synthesize_speech_local", side_effect=_fake_synth) as mock_synth:
+            ppd.render_or_synthesize_part(client, "Narrator: Hello.", str(part_wav))
+            self.assertEqual(mock_synth.call_count, 1)
+            self.assertTrue(ppd.is_speech_cache_fresh(part_wav))
+            # Second run reuses fresh part
+            ppd.render_or_synthesize_part(client, "Narrator: Hello.", str(part_wav))
+            self.assertEqual(mock_synth.call_count, 1)
+
+        # 2. Failed dialogue synthesis does not poison dialogue.wav cache; failed MP3 leaves existing MP3 intact
+        pilot_dir = self.work_dir / "pilot_out"
+        mp3_path = self.work_dir / "public_out" / "track.mp3"
+        mp3_path.parent.mkdir(parents=True, exist_ok=True)
+        mp3_path.write_bytes(b"GOOD_EXISTING_MP3" * 1000)
+
+        def _failing_synth(_prompt, tmp_wav, **_kwargs):
+            pathlib.Path(tmp_wav).write_bytes(b"PARTIAL")
+            raise RuntimeError("synth crash")
+
+        with (
+            patch.object(spa, "PILOT_OUTPUT_DIR", pilot_dir),
+            patch("sync_public_audio.synthesize_speech_local", side_effect=_failing_synth),
+            self.assertRaises(RuntimeError),
+        ):
+            spa.render_spoken_scene_mp3(mp3_path, "room_tone", "Narrator: Hi", [], force=True)
+
+        dialogue_wav = pilot_dir / "catalog_spoken" / "track" / "dialogue.wav"
+        self.assertFalse(dialogue_wav.exists())
+        self.assertFalse((pilot_dir / "catalog_spoken" / "track" / "dialogue.tmp.wav").exists())
+
+        with (
+            patch.object(spa, "PILOT_OUTPUT_DIR", pilot_dir),
+            patch("sync_public_audio.synthesize_speech_local", side_effect=_fake_synth),
+            patch("sync_public_audio.generate_synthetic_ambience"),
+            patch("sync_public_audio.mix_soundtrack_and_sfx"),
+            patch("produce_pilot_deliverables.subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffmpeg")),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            spa.render_spoken_scene_mp3(mp3_path, "room_tone", "Narrator: Hi", [], force=True)
+
+        # Existing MP3 must still hold original good bytes because convert_wav_to_mp3 encodes to a temp file
+        self.assertTrue(mp3_path.read_bytes().startswith(b"GOOD_EXISTING_MP3"))
+        self.assertFalse(mp3_path.with_name(".track.tmp.mp3").exists())
+
+    def test_orchestrator_preserves_scene_voice_assignments_across_chunks(self):
+        captured_overrides = []
+
+        def _fake_synth(_prompt, out_wav, **_kwargs):
+            captured_overrides.append(_kwargs.get("voice_overrides"))
+            pathlib.Path(out_wav).write_bytes(b"RIFF" + b"0" * 2500)
+            return out_wav
+
+        orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_voices"))
+        orchestrator.fish_audio.api_key = ""
+        orchestrator.gemini_tts._client = None
+        scene = SceneSpec(
+            scene_id="scene_multi_chunk",
+            title="Multi Chunk",
+            setting="Room",
+            intimacy_level="none",
+            characters={
+                "A": {"voice": "Algenib", "profile": "Lead"},
+                "B": {"voice": "Puck", "profile": "Partner"},
+            },
+            transcript="Narrator: Start.\nA: Hey.\nB: Hi.\nNarrator: End.",
+        )
+        from qc_harness import AudioMetrics
+
+        with (
+            patch("local_neural_tts.synthesize_speech_local", side_effect=_fake_synth),
+            patch("tts_orchestrator.stitch_parts"),
+            patch.object(
+                orchestrator.qc_harness,
+                "evaluate_file",
+                return_value=AudioMetrics(
+                    file_path="out.wav",
+                    file_name="out.wav",
+                    duration_sec=2.0,
+                    channels=1,
+                    sample_rate=24000,
+                    integrated_lufs=-16.0,
+                    loudness_range_lu=4.0,
+                    true_peak_dbfs=-1.2,
+                    max_momentary_lufs=-14.0,
+                    max_short_term_lufs=-15.0,
+                    silence_count=0,
+                    max_silence_duration=0.0,
+                    longest_silence_start=0.0,
+                    passed_qc=True,
+                ),
+            ),
+        ):
+            orchestrator.process_scene(scene)
+
+        self.assertGreaterEqual(len(captured_overrides), 2)
+        self.assertIsNotNone(captured_overrides[0])
+        self.assertEqual(captured_overrides[0]["Narrator"], captured_overrides[1]["Narrator"])
 
 
 if __name__ == "__main__":

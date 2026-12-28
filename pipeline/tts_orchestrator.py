@@ -187,6 +187,18 @@ class AudioPipelineOrchestrator:
                 return ref_id
         return None
 
+    @staticmethod
+    def _build_local_prompt(scene: SceneSpec, transcript_body: str) -> str:
+        char_lines = [
+            f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
+            for name, info in scene.characters.items()
+        ]
+        return (
+            f"# AUDIO PROFILE: {scene.title}\n"
+            f"### DIRECTOR'S NOTES\nStyle:\n{chr(10).join(char_lines)}\n"
+            f"#### TRANSCRIPT\n{transcript_body}\n"
+        )
+
     def render_part(
         self,
         part_idx: int,
@@ -195,6 +207,7 @@ class AudioPipelineOrchestrator:
         provider: str,
         scene_dir: pathlib.Path,
         previous_interaction_id: Optional[str] = None,
+        voice_overrides: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, Optional[str]]:
         """Renders an individual audio chunk using the selected provider."""
         part_wav = str(scene_dir / f"part_{part_idx:02d}.wav")
@@ -219,6 +232,7 @@ class AudioPipelineOrchestrator:
                 output_path=part_wav,
                 reference_id=self._first_fish_audio_ref(scene),
                 audio_format="wav",
+                known_speakers=list(scene.characters.keys()),
             )
             return part_wav, None
 
@@ -228,17 +242,17 @@ class AudioPipelineOrchestrator:
         except (ImportError, ValueError):
             from local_neural_tts import LocalTTSUnavailableError, synthesize_speech_local
 
-        char_lines = [
-            f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
-            for name, info in scene.characters.items()
-        ]
-        prompt_for_local = (
-            f"# AUDIO PROFILE: {scene.title}\n"
-            f"### DIRECTOR'S NOTES\nStyle:\n{chr(10).join(char_lines)}\n"
-            f"#### TRANSCRIPT\n{chunk_transcript}\n"
-        )
+        prompt_for_local = self._build_local_prompt(scene, chunk_transcript)
         try:
-            synthesize_speech_local(prompt_for_local, part_wav, prefer_fast=True)
+            if voice_overrides:
+                synthesize_speech_local(
+                    prompt_for_local,
+                    part_wav,
+                    prefer_fast=True,
+                    voice_overrides=voice_overrides,
+                )
+            else:
+                synthesize_speech_local(prompt_for_local, part_wav, prefer_fast=True)
         except RuntimeError as exc:
             raise LocalTTSUnavailableError(
                 f"Unable to synthesize scene '{scene.scene_id}' chunk {part_idx}: "
@@ -271,16 +285,31 @@ class AudioPipelineOrchestrator:
         provider = self.route_provider(scene)
         logger.info("Selected provider: %s (intimacy: %s)", provider, scene.intimacy_level)
 
-        # 2. Split transcript into 2-speaker chunks
+        # 2. Split transcript into 2-speaker chunks and lock scene-wide voice assignments
         chunks = self.split_transcript_by_speakers(scene.transcript)
         logger.info("Split transcript into %d chunk(s)", len(chunks))
+
+        scene_voice_overrides: Optional[Dict[str, str]] = None
+        if len(chunks) > 1:
+            try:
+                from .local_neural_tts import isolate_transcript_section, parse_dialogue_turns
+            except (ImportError, ValueError):
+                from local_neural_tts import isolate_transcript_section, parse_dialogue_turns
+            full_prompt = self._build_local_prompt(scene, isolate_transcript_section(scene.transcript))
+            scene_voice_overrides, _ = parse_dialogue_turns(full_prompt)
 
         # 3. Render parts with session continuity within the scene
         raw_parts = []
         prev_id = None
         for i, chunk in enumerate(chunks, 1):
             part_file, prev_id = self.render_part(
-                i, scene, chunk, provider, scene_dir, previous_interaction_id=prev_id
+                i,
+                scene,
+                chunk,
+                provider,
+                scene_dir,
+                previous_interaction_id=prev_id,
+                voice_overrides=scene_voice_overrides,
             )
             raw_parts.append(part_file)
 

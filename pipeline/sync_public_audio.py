@@ -4,13 +4,14 @@
 1. Synthesizes all 5 pilot deliverables with multi-speaker neural TTS (Kokoro-82M / Piper ONNX),
    realistic non-tonal acoustic SFX, and EBU R128 mastering via `produce_pilot_deliverables.py`.
 2. Copies the 5 pilot master MP3s into `public/audio/`.
-3. Synthesizes spoken multi-speaker scenes for catalog stories 6–12 and all 8 paired
+3. Synthesizes spoken multi-speaker scenes for catalog stories 6-12 and all 8 paired
    Aftercare stems referenced in `src/catalog.ts`, ensuring every track in the
    PWA catalog contains real spoken male voices and zero sine-wave tones.
 """
 
 import argparse
 import logging
+import os
 import pathlib
 import shutil
 import sys
@@ -28,8 +29,11 @@ from mastering import (
 )
 from produce_pilot_deliverables import (
     OUTPUT_DIR as PILOT_OUTPUT_DIR,
+    SPEECH_CACHE_VERSION,
     convert_wav_to_mp3,
+    is_speech_cache_fresh,
     main as produce_pilots_main,
+    mark_speech_cache_fresh,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -46,7 +50,7 @@ PILOT_MP3_NAMES = [
     "story5_late_night_shift_master.mp3",
 ]
 
-# Spoken multi-speaker scripts for catalog stories 6–12
+# Spoken multi-speaker scripts for catalog stories 6-12
 EXTRA_CATALOG_SCENES: List[Tuple[str, str, str, List[Dict[str, object]]]] = [
     (
         "story6_locker_room_overtime_master.mp3",
@@ -288,19 +292,36 @@ def render_spoken_scene_mp3(
     force: bool = False,
 ) -> None:
     """Synthesizes multi-speaker speech, mixes subtle ambience + acoustic foley, and masters to MP3."""
-    if not force and mp3_path.exists() and mp3_path.stat().st_size > 10000:
-        logger.info("Already exists: %s", mp3_path.relative_to(REPO_ROOT))
+    work_dir = PILOT_OUTPUT_DIR / "catalog_spoken" / mp3_path.stem
+    mp3_marker = work_dir / f"{mp3_path.name}.{SPEECH_CACHE_VERSION}.ok"
+    if not force and is_speech_cache_fresh(mp3_path, min_bytes=10000, marker_path=mp3_marker):
+        try:
+            display_path = mp3_path.relative_to(REPO_ROOT)
+        except ValueError:
+            display_path = mp3_path
+        logger.info("Already exists (%s): %s", SPEECH_CACHE_VERSION, display_path)
         return
 
-    work_dir = PILOT_OUTPUT_DIR / "catalog_spoken" / mp3_path.stem
     work_dir.mkdir(parents=True, exist_ok=True)
+    if mp3_marker.exists():
+        mp3_marker.unlink()
 
     dialogue_wav = work_dir / "dialogue.wav"
     ambience_wav = work_dir / "ambience.wav"
     master_wav = work_dir / f"{mp3_path.stem}.wav"
 
-    if force or not dialogue_wav.exists():
-        synthesize_speech_local(prompt, str(dialogue_wav), speed=0.92)
+    if force or not is_speech_cache_fresh(dialogue_wav, min_bytes=1000):
+        tmp_dialogue = work_dir / f"{dialogue_wav.stem}.tmp{dialogue_wav.suffix}"
+        if tmp_dialogue.exists():
+            tmp_dialogue.unlink()
+        try:
+            synthesize_speech_local(prompt, str(tmp_dialogue), speed=0.92)
+            os.replace(tmp_dialogue, dialogue_wav)
+            mark_speech_cache_fresh(dialogue_wav)
+        except Exception:
+            if tmp_dialogue.exists():
+                tmp_dialogue.unlink()
+            raise
 
     generate_synthetic_ambience(str(ambience_wav), duration_sec=45.0, ambience_type=ambience_type)
 
@@ -324,6 +345,7 @@ def render_spoken_scene_mp3(
         true_peak_dbtp=-1.2,
     )
     convert_wav_to_mp3(str(master_wav), str(mp3_path))
+    mark_speech_cache_fresh(mp3_path, marker_path=mp3_marker)
 
 
 def main() -> None:
@@ -339,10 +361,11 @@ def main() -> None:
     AFTERCARE_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1. Produce the 5 pilot deliverables (with real speech + acoustic foley)
-    missing_pilots = [
-        name for name in PILOT_MP3_NAMES if not (PILOT_OUTPUT_DIR / name).exists()
+    stale_or_missing_pilots = [
+        name for name in PILOT_MP3_NAMES
+        if not is_speech_cache_fresh(PILOT_OUTPUT_DIR / name, min_bytes=10000)
     ]
-    if args.force or missing_pilots:
+    if args.force or stale_or_missing_pilots:
         logger.info("Producing 5 pilot deliverables with multi-speaker neural TTS...")
         produce_pilots_main()
 
@@ -350,10 +373,19 @@ def main() -> None:
     for name in PILOT_MP3_NAMES:
         src = PILOT_OUTPUT_DIR / name
         dst = PUBLIC_AUDIO_DIR / name
-        shutil.copy2(src, dst)
+        tmp_dst = dst.with_name(f".{dst.stem}.tmp{dst.suffix}")
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        try:
+            shutil.copy2(src, tmp_dst)
+            os.replace(tmp_dst, dst)
+        except Exception:
+            if tmp_dst.exists():
+                tmp_dst.unlink()
+            raise
         logger.info("Synced pilot master -> %s", dst.relative_to(REPO_ROOT))
 
-    # 3. Synthesize spoken scenes for catalog stories 6–12
+    # 3. Synthesize spoken scenes for catalog stories 6-12
     for name, amb_type, prompt, sfx_specs in EXTRA_CATALOG_SCENES:
         render_spoken_scene_mp3(
             PUBLIC_AUDIO_DIR / name,

@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger("local_neural_tts")
 
@@ -58,8 +58,22 @@ KOKORO_MALE_ROTATION: List[str] = [
     "am_eric",
 ]
 
+# Stable voice-indexed pitch multipliers for Piper fallback (independent of speaker order)
+VOICE_PITCH_PRESETS: Dict[str, float] = {
+    "am_onyx": 0.87,
+    "am_adam": 0.87,
+    "am_michael": 0.87,
+    "am_fenrir": 0.93,
+    "am_eric": 0.93,
+    "am_puck": 1.00,
+    "am_liam": 0.94,
+    "am_echo": 0.88,
+    "bm_george": 0.84,
+}
+
 # Inline paralinguistic cues and stage directions to strip or convert to natural pauses
 INLINE_CUE_RE = re.compile(r"\[([^\]]+)\]")
+LEADING_BRACKET_TAG_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 
 KOKORO_VENV_CANDIDATES = [
     pathlib.Path("/mnt/1tb-nvme/gitext/voice/story-voice/.venv/bin/python"),
@@ -109,6 +123,7 @@ PARALINGUISTIC_BRACKET_CUES = {
     "breath catch",
     "heavy breath",
     "pant",
+    "panting",
     "sighs",
     "gasp",
     "deep breath",
@@ -120,6 +135,15 @@ PARALINGUISTIC_BRACKET_CUES = {
     "chuckles",
     "adoration",
     "interest",
+    "whispers",
+    "whispering",
+    "exhales",
+    "inhales",
+    "murmurs",
+    "laughs",
+    "softly",
+    "quietly",
+    "breathes",
 }
 
 
@@ -135,10 +159,18 @@ def isolate_transcript_section(prompt_or_text: str) -> str:
     return prompt_or_text.strip()
 
 
-def extract_clean_spoken_text(prompt_or_text: str) -> str:
+def extract_clean_spoken_text(
+    prompt_or_text: str,
+    known_speakers: Optional[Iterable[str]] = None,
+    require_transcript_context: bool = False,
+) -> str:
     """Returns pure spoken prose/dialogue stripped of all markdown headers, director notes,
     speaker prefixes, and bracketed stage directions (safe for Fish Audio, Piper, or any standard TTS)."""
-    _, turns = parse_dialogue_turns(prompt_or_text)
+    _, turns = parse_dialogue_turns(
+        prompt_or_text,
+        known_speakers=known_speakers,
+        require_transcript_context=require_transcript_context,
+    )
     return " ".join(utterance for _, utterance, _ in turns)
 
 
@@ -263,24 +295,72 @@ def _next_metadata_state(line: str, in_metadata_block: bool) -> bool:
     return in_metadata_block
 
 
-def _extract_bracketed_speaker(line: str) -> Optional[str]:
-    """Returns speaker name if line is a standalone bracketed speaker tag, else None."""
-    if not (line.startswith("[") and line.endswith("]") and ":" not in line):
-        return None
-    inner = line[1:-1].strip()
+def _extract_leading_bracketed_speaker(line: str) -> Tuple[Optional[str], str]:
+    """Returns (speaker_name, trailing_text) if line starts with a bracketed speaker tag."""
+    m = LEADING_BRACKET_TAG_RE.match(line)
+    if not m:
+        return None, line
+    inner = m.group(1).strip()
+    rest = m.group(2).strip()
     inner_l = inner.lower()
-    if inner_l in PARALINGUISTIC_BRACKET_CUES or inner_l in FORBIDDEN_METADATA_SPEAKERS:
-        return None
-    return inner
+    if (
+        not inner
+        or ":" in inner
+        or "," in inner
+        or inner_l in PARALINGUISTIC_BRACKET_CUES
+        or inner_l in FORBIDDEN_METADATA_SPEAKERS
+        or not SPEAKER_NAME_RE.fullmatch(inner)
+    ):
+        return None, line
+    return inner, rest
 
 
-def _split_speaker_utterance(line: str, current_speaker: str) -> Tuple[str, str, bool]:
+def _is_established_speaker_label(
+    cand_s: str,
+    speaker_to_gemini: Dict[str, str],
+    known_speakers: Optional[Iterable[str]] = None,
+    allow_unlisted_proper_names: bool = True,
+) -> bool:
+    """Checks whether a colon prefix is a speaker label rather than ordinary prose."""
+    if not cand_s or not SPEAKER_NAME_RE.fullmatch(cand_s):
+        return False
+    if cand_s.lower() == "narrator":
+        return True
+    if _resolve_gemini_voice(cand_s, speaker_to_gemini) is not None:
+        return True
+    if known_speakers:
+        known_map = {sp.strip(): sp.strip() for sp in known_speakers if sp and sp.strip()}
+        if _resolve_gemini_voice(cand_s, known_map) is not None:
+            return True
+    if not allow_unlisted_proper_names:
+        return False
+    tokens = cand_s.split()
+    return len(tokens) <= 3 and all(tok[0].isupper() or tok[0].isdigit() for tok in tokens)
+
+
+def _split_speaker_utterance(
+    line: str,
+    current_speaker: str,
+    speaker_to_gemini: Optional[Dict[str, str]] = None,
+    known_speakers: Optional[Iterable[str]] = None,
+    allow_colon_speaker_strip: bool = True,
+    allow_unlisted_proper_names: bool = True,
+) -> Tuple[str, str, bool]:
     """Splits a transcript line into (speaker, utterance, should_skip)."""
     cand, sep, rest = line.partition(":")
     cand_s = cand.strip()
-    if sep == ":" and SPEAKER_NAME_RE.fullmatch(cand_s):
-        if cand_s.lower() in FORBIDDEN_METADATA_SPEAKERS:
-            return current_speaker, "", True
+    if sep == ":" and cand_s.lower() in FORBIDDEN_METADATA_SPEAKERS:
+        return current_speaker, "", True
+    if (
+        allow_colon_speaker_strip
+        and sep == ":"
+        and _is_established_speaker_label(
+            cand_s,
+            speaker_to_gemini or {},
+            known_speakers=known_speakers,
+            allow_unlisted_proper_names=allow_unlisted_proper_names,
+        )
+    ):
         return cand_s, rest.strip(), False
     return current_speaker, line, False
 
@@ -298,7 +378,35 @@ def _should_skip_transcript_line(line: str, in_metadata_block: bool) -> Tuple[bo
     return False, False
 
 
-def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]]:
+def _has_transcript_context(
+    prompt_or_text: str,
+    speaker_to_gemini: Dict[str, str],
+    known_speakers: Optional[Iterable[str]],
+) -> bool:
+    """Returns True when text carries transcript structure or explicit speaker context."""
+    if known_speakers and any(sp and sp.strip() for sp in known_speakers):
+        return True
+    if speaker_to_gemini or TRANSCRIPT_HEADER_RE.search(prompt_or_text):
+        return True
+    for raw_line in prompt_or_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("narrator:"):
+            return True
+        bracketed_sp, _ = _extract_leading_bracketed_speaker(line)
+        if bracketed_sp is not None:
+            return True
+    return False
+
+
+def _parse_transcript_lines(
+    transcript_body: str,
+    speaker_to_gemini: Optional[Dict[str, str]] = None,
+    known_speakers: Optional[Iterable[str]] = None,
+    allow_colon_speaker_strip: bool = True,
+    allow_unlisted_proper_names: bool = True,
+) -> List[Tuple[str, str, float]]:
     """Parses isolated transcript lines into (speaker, cleaned_text, pause_sec) turns."""
     turns: List[Tuple[str, str, float]] = []
     current_speaker = "Narrator"
@@ -310,12 +418,21 @@ def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]
         if skip_meta:
             continue
 
-        bracketed_sp = _extract_bracketed_speaker(line)
+        bracketed_sp, after_bracket = _extract_leading_bracketed_speaker(line)
         if bracketed_sp is not None:
             current_speaker = bracketed_sp
-            continue
+            if not after_bracket:
+                continue
+            line = after_bracket
 
-        current_speaker, utterance, skip_line = _split_speaker_utterance(line, current_speaker)
+        current_speaker, utterance, skip_line = _split_speaker_utterance(
+            line,
+            current_speaker,
+            speaker_to_gemini=speaker_to_gemini,
+            known_speakers=known_speakers,
+            allow_colon_speaker_strip=allow_colon_speaker_strip,
+            allow_unlisted_proper_names=allow_unlisted_proper_names,
+        )
         if skip_line or not utterance:
             continue
 
@@ -330,17 +447,35 @@ def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]
 def _assign_kokoro_voices(
     turns: List[Tuple[str, str, float]],
     speaker_to_gemini: Dict[str, str],
+    voice_overrides: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
-    """Maps speakers to distinct Kokoro voices, pre-claiming explicit assignments first."""
+    """Maps speakers to distinct Kokoro voices, pre-claiming all explicit scene voices first."""
     speaker_to_kokoro: Dict[str, str] = {}
     used_voices: List[str] = []
     ordered_speakers = list(dict.fromkeys(sp for sp, _, _ in turns))
 
+    if voice_overrides:
+        for sp, vc in voice_overrides.items():
+            if vc not in used_voices:
+                used_voices.append(vc)
+        for sp in ordered_speakers:
+            resolved = _resolve_gemini_voice(sp, voice_overrides)
+            if resolved:
+                speaker_to_kokoro[sp] = resolved
+
     for sp in ordered_speakers:
+        if sp in speaker_to_kokoro:
+            continue
         gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
         mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice) if gem_voice else None
         if mapped and mapped not in used_voices:
             speaker_to_kokoro[sp] = mapped
+            used_voices.append(mapped)
+
+    # Reserve explicit voices declared for other scene characters not speaking in this chunk
+    for gem_voice in speaker_to_gemini.values():
+        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice)
+        if mapped and mapped not in used_voices:
             used_voices.append(mapped)
 
     for sp in ordered_speakers:
@@ -354,7 +489,12 @@ def _assign_kokoro_voices(
     return speaker_to_kokoro
 
 
-def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tuple[str, str, float]]]:
+def parse_dialogue_turns(
+    prompt_or_text: str,
+    known_speakers: Optional[Iterable[str]] = None,
+    voice_overrides: Optional[Dict[str, str]] = None,
+    require_transcript_context: bool = False,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, float]]]:
     """Parses a canonical markdown prompt or plain transcript into speaker-attributed turns.
 
     Guarantees that `# SYSTEM PREAMBLE`, `# AUDIO PROFILE`, `### THE SCENE`, and
@@ -368,8 +508,27 @@ def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tupl
     text = prompt_or_text.strip()
     speaker_to_gemini = _extract_speaker_voices(text)
     transcript_body = isolate_transcript_section(text)
-    turns = _parse_transcript_lines(transcript_body)
-    speaker_to_kokoro = _assign_kokoro_voices(turns, speaker_to_gemini)
+    has_header = bool(TRANSCRIPT_HEADER_RE.search(text))
+    if require_transcript_context:
+        in_transcript = _has_transcript_context(text, speaker_to_gemini, known_speakers)
+        allow_colon_strip = in_transcript
+        allow_unlisted = has_header
+    else:
+        allow_colon_strip = True
+        allow_unlisted = True
+
+    turns = _parse_transcript_lines(
+        transcript_body,
+        speaker_to_gemini=speaker_to_gemini,
+        known_speakers=known_speakers,
+        allow_colon_speaker_strip=allow_colon_strip,
+        allow_unlisted_proper_names=allow_unlisted,
+    )
+    speaker_to_kokoro = _assign_kokoro_voices(
+        turns,
+        speaker_to_gemini,
+        voice_overrides=voice_overrides,
+    )
     return speaker_to_kokoro, turns
 
 
@@ -445,7 +604,6 @@ sf.write(output_wav, full_audio, sample_rate, subtype="PCM_16")
     env = os.environ.copy()
     env["VIRTUAL_ENV"] = venv_dir
     env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
-    env.setdefault("HF_HOME", "/home/jgf2/mnt/xstore/.cache/huggingface")
 
     try:
         res = subprocess.run(
@@ -460,9 +618,19 @@ sf.write(output_wav, full_audio, sample_rate, subtype="PCM_16")
         if res.returncode == 0 and os.path.exists(output_wav) and os.path.getsize(output_wav) > 2000:
             return True
         logger.warning("Kokoro subprocess returned %d: %s", res.returncode, res.stderr[-400:])
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         logger.warning("Kokoro synthesis exception: %s", e)
+    if os.path.exists(output_wav):
+        os.remove(output_wav)
     return False
+
+
+def _speaker_pitch_for_voice(voice: str) -> float:
+    """Selects a deterministic Piper pitch multiplier from the assigned voice ID."""
+    if voice in VOICE_PITCH_PRESETS:
+        return VOICE_PITCH_PRESETS[voice]
+    fallback_presets = [1.0, 0.88, 0.94, 0.84]
+    return fallback_presets[sum(ord(ch) for ch in voice) % len(fallback_presets)]
 
 
 def _synthesize_with_piper(
@@ -473,73 +641,80 @@ def _synthesize_with_piper(
     """Fallback local neural synthesis using Piper ONNX (`en_US-ryan-high.onnx`)."""
     piper_bin = next((p for p in PIPER_BIN_CANDIDATES if p and os.path.exists(p)), None)
     ryan_model = PIPER_VOICE_DIR / "en_US-ryan-high.onnx"
-    if not piper_bin or not ryan_model.exists():
+    if not piper_bin or not ryan_model.exists() or not turns:
         return False
 
-    # Assign subtle pitch/rate shifts per speaker so multi-speaker dialogue stays distinct
-    speakers = list(speaker_to_voice.keys())
-    speaker_pitch: Dict[str, float] = {}
-    pitch_presets = [1.0, 0.88, 0.94, 0.84]
-    for idx, sp in enumerate(speakers):
-        v = speaker_to_voice[sp]
-        if v in ("am_onyx", "am_adam", "am_michael"):
-            speaker_pitch[sp] = 0.87
-        elif v in ("am_fenrir", "am_eric"):
-            speaker_pitch[sp] = 0.93
-        else:
-            speaker_pitch[sp] = pitch_presets[idx % len(pitch_presets)]
+    speaker_pitch: Dict[str, float] = {
+        sp: _speaker_pitch_for_voice(v) for sp, v in speaker_to_voice.items()
+    }
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        part_files: List[str] = []
-        for idx, (speaker, text, pause_sec) in enumerate(turns):
-            raw_turn = os.path.join(tmpdir, f"turn_{idx:03d}_raw.wav")
-            proc_turn = os.path.join(tmpdir, f"turn_{idx:03d}.wav")
-            res = subprocess.run(
-                [
-                    piper_bin,
-                    "--model", str(ryan_model),
-                    "--output_file", raw_turn,
-                    "--length_scale", "1.18",
-                    "--sentence_silence", "0.40",
-                ],
-                input=text,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=60,
-            )
-            if res.returncode != 0 or not os.path.exists(raw_turn):
-                continue
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            part_files: List[str] = []
+            for idx, (speaker, text, pause_sec) in enumerate(turns):
+                raw_turn = os.path.join(tmpdir, f"turn_{idx:03d}_raw.wav")
+                proc_turn = os.path.join(tmpdir, f"turn_{idx:03d}.wav")
+                res = subprocess.run(
+                    [
+                        piper_bin,
+                        "--model", str(ryan_model),
+                        "--output_file", raw_turn,
+                        "--length_scale", "1.18",
+                        "--sentence_silence", "0.40",
+                    ],
+                    input=text,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                )
+                if res.returncode != 0 or not os.path.exists(raw_turn):
+                    logger.warning(
+                        "Piper turn %d failed (code %d): %s",
+                        idx,
+                        res.returncode,
+                        (res.stderr or "")[-200:],
+                    )
+                    return False
 
-            pitch = speaker_pitch.get(speaker, 1.0)
-            pad_ms = max(450, int(pause_sec * 1000))
-            af = (
-                f"asetrate=22050*{pitch:.3f},aresample=24000,atempo={0.92 / max(0.8, min(1.2, pitch)):.3f},"
-                f"apad=pad_dur={pad_ms}ms"
-            )
+                pitch = speaker_pitch.get(speaker, 1.0)
+                pad_ms = max(450, int(pause_sec * 1000))
+                af = (
+                    f"asetrate=22050*{pitch:.3f},aresample=24000,atempo={0.92 / max(0.8, min(1.2, pitch)):.3f},"
+                    f"apad=pad_dur={pad_ms}ms"
+                )
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", raw_turn, "-af", af, "-ar", "24000", "-ac", "1", proc_turn],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                part_files.append(proc_turn)
+
+            if not part_files:
+                return False
+
+            inputs: List[str] = []
+            for p in part_files:
+                inputs.extend(["-i", p])
+            concat_str = "".join(f"[{i}:a]" for i in range(len(part_files)))
+            filter_complex = f"{concat_str}concat=n={len(part_files)}:v=0:a=1[outa]"
+            tmp_out = os.path.join(tmpdir, "piper_combined.wav")
             subprocess.run(
-                ["ffmpeg", "-y", "-i", raw_turn, "-af", af, "-ar", "24000", "-ac", "1", proc_turn],
+                ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", "[outa]", "-ar", "24000", "-ac", "1", tmp_out],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
-            part_files.append(proc_turn)
-
-        if not part_files:
-            return False
-
-        inputs: List[str] = []
-        for p in part_files:
-            inputs.extend(["-i", p])
-        concat_str = "".join(f"[{i}:a]" for i in range(len(part_files)))
-        filter_complex = f"{concat_str}concat=n={len(part_files)}:v=0:a=1[outa]"
-        subprocess.run(
-            ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", "[outa]", "-ar", "24000", "-ac", "1", output_wav],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-        return os.path.exists(output_wav) and os.path.getsize(output_wav) > 2000
+            if not (os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 2000):
+                return False
+            shutil.move(tmp_out, output_wav)
+            return True
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.warning("Piper synthesis failed: %s", exc)
+        if os.path.exists(output_wav):
+            os.remove(output_wav)
+        return False
 
 
 def _synthesize_with_espeak(
@@ -548,29 +723,39 @@ def _synthesize_with_espeak(
 ) -> bool:
     """Last-resort spoken speech fallback via espeak-ng (for minimal CI containers)."""
     espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
-    if not espeak_bin:
+    if not espeak_bin or not turns:
         return False
 
     full_text = " ... ".join(t[1] for t in turns)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        raw_wav = os.path.join(tmpdir, "espeak_raw.wav")
-        subprocess.run(
-            [espeak_bin, "-v", "en-us+m3", "-p", "32", "-s", "145", "-w", raw_wav, full_text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", raw_wav,
-                "-af", "highpass=f=80,lowpass=f=6500,volume=-6dB,apad=pad_dur=400ms",
-                "-ar", "24000", "-ac", "1", output_wav,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-        return os.path.exists(output_wav) and os.path.getsize(output_wav) > 1000
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_wav = os.path.join(tmpdir, "espeak_raw.wav")
+            tmp_out = os.path.join(tmpdir, "espeak_out.wav")
+            subprocess.run(
+                [espeak_bin, "-v", "en-us+m3", "-p", "32", "-s", "145", "-w", raw_wav, full_text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", raw_wav,
+                    "-af", "highpass=f=80,lowpass=f=6500,volume=-6dB,apad=pad_dur=400ms",
+                    "-ar", "24000", "-ac", "1", tmp_out,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            if not (os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 1000):
+                return False
+            shutil.move(tmp_out, output_wav)
+            return True
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.warning("espeak-ng synthesis failed: %s", exc)
+        if os.path.exists(output_wav):
+            os.remove(output_wav)
+        return False
 
 
 def synthesize_speech_local(
@@ -578,6 +763,7 @@ def synthesize_speech_local(
     output_wav: str,
     speed: float = 0.94,
     prefer_fast: bool = False,
+    voice_overrides: Optional[Dict[str, str]] = None,
 ) -> str:
     """Synthesizes multi-speaker speech to `output_wav` using local neural TTS.
 
@@ -590,16 +776,22 @@ def synthesize_speech_local(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    speaker_to_voice, turns = parse_dialogue_turns(prompt_or_text)
+    speaker_to_voice, turns = parse_dialogue_turns(
+        prompt_or_text,
+        voice_overrides=voice_overrides,
+    )
     logger.info(
         "Local neural TTS: %d dialogue turns across speakers %s",
         len(turns),
         speaker_to_voice,
     )
 
-    if prefer_fast and _synthesize_with_piper(speaker_to_voice, turns, output_wav):
-        logger.info("Synthesized speech via Piper ONNX -> %s", output_wav)
-        return output_wav
+    piper_attempted = False
+    if prefer_fast:
+        piper_attempted = True
+        if _synthesize_with_piper(speaker_to_voice, turns, output_wav):
+            logger.info("Synthesized speech via Piper ONNX -> %s", output_wav)
+            return output_wav
 
     kokoro_py = _find_kokoro_python()
     if kokoro_py and _synthesize_with_kokoro_subprocess(
@@ -608,7 +800,7 @@ def synthesize_speech_local(
         logger.info("Synthesized multi-speaker speech via Kokoro-82M -> %s", output_wav)
         return output_wav
 
-    if _synthesize_with_piper(speaker_to_voice, turns, output_wav):
+    if not piper_attempted and _synthesize_with_piper(speaker_to_voice, turns, output_wav):
         logger.info("Synthesized speech via Piper ONNX -> %s", output_wav)
         return output_wav
 

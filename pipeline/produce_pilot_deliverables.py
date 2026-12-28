@@ -25,7 +25,7 @@ import os
 import pathlib
 import subprocess
 import sys
-from typing import Dict, Any, List
+from typing import Any, Dict, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -43,19 +43,63 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("produce_pilot_deliverables")
 
 OUTPUT_DIR = pathlib.Path(__file__).resolve().parent / "artifacts" / "pilot_production"
+SPEECH_CACHE_VERSION = "neural-speech-v1"
+
+
+def cache_marker_path(artifact_path: str | pathlib.Path) -> pathlib.Path:
+    """Returns the sidecar version marker path for a generated audio artifact."""
+    return pathlib.Path(f"{artifact_path}.{SPEECH_CACHE_VERSION}.ok")
+
+
+def is_speech_cache_fresh(
+    artifact_path: str | pathlib.Path,
+    min_bytes: int = 1000,
+    marker_path: Optional[pathlib.Path] = None,
+) -> bool:
+    """Returns True only if artifact exists above min_bytes and has a matching speech marker."""
+    artifact = pathlib.Path(artifact_path)
+    marker = marker_path or cache_marker_path(artifact)
+    if not (artifact.exists() and artifact.stat().st_size > min_bytes and marker.exists()):
+        return False
+    try:
+        return marker.read_text(encoding="utf-8").strip() == SPEECH_CACHE_VERSION
+    except OSError:
+        return False
+
+
+def mark_speech_cache_fresh(
+    artifact_path: str | pathlib.Path,
+    marker_path: Optional[pathlib.Path] = None,
+) -> None:
+    """Writes the current speech generation marker after artifact creation succeeds."""
+    marker = marker_path or cache_marker_path(artifact_path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{SPEECH_CACHE_VERSION}\n", encoding="utf-8")
 
 
 def convert_wav_to_mp3(wav_path: str, mp3_path: str, bitrate: str = "192k") -> None:
-    """Converts a WAV master file to broadcast-quality MP3."""
+    """Converts a WAV master file to broadcast-quality MP3 atomically via a temp file."""
+    dst = pathlib.Path(mp3_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_mp3 = dst.with_name(f".{dst.stem}.tmp{dst.suffix}")
+    if tmp_mp3.exists():
+        tmp_mp3.unlink()
+
     cmd = [
         "ffmpeg",
         "-y",
         "-i", wav_path,
         "-codec:a", "libmp3lame",
         "-b:a", bitrate,
-        mp3_path,
+        str(tmp_mp3),
     ]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        os.replace(tmp_mp3, dst)
+    except Exception:
+        if tmp_mp3.exists():
+            tmp_mp3.unlink()
+        raise
     logger.info("Converted %s -> %s (%s)", wav_path, mp3_path, bitrate)
 
 
@@ -67,29 +111,50 @@ def render_or_synthesize_part(
 ) -> str:
     """Renders speech using Gemini TTS client if initialized, or local neural multi-speaker TTS."""
     del simulated_duration
-    if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-        logger.info("Part already exists: %s", output_path)
+    if is_speech_cache_fresh(output_path, min_bytes=1000):
+        logger.info("Part already exists (%s): %s", SPEECH_CACHE_VERSION, output_path)
         return output_path
 
     out_dir = os.path.dirname(output_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    if tts_client and tts_client._client:
-        try:
-            sp_to_vc, active = tts_client.parse_speakers_from_markdown(prompt)
-            speech_cfg = tts_client.build_speech_config(active, sp_to_vc)
-            tts_client.synthesize(
-                prompt_content=prompt,
-                output_path=output_path,
-                speech_config=speech_cfg,
-                previous_interaction_id=None,
-            )
-            return output_path
-        except Exception as e:
-            logger.warning("Gemini TTS synthesis call encountered error: %s. Using local neural TTS engine.", e)
+    marker = cache_marker_path(output_path)
+    if marker.exists():
+        marker.unlink()
 
-    return synthesize_speech_local(prompt, output_path)
+    tmp_wav = f"{output_path}.tmp.wav"
+    if os.path.exists(tmp_wav):
+        os.remove(tmp_wav)
+
+    try:
+        synthesized = False
+        if tts_client and tts_client._client:
+            try:
+                sp_to_vc, active = tts_client.parse_speakers_from_markdown(prompt)
+                speech_cfg = tts_client.build_speech_config(active, sp_to_vc)
+                tts_client.synthesize(
+                    prompt_content=prompt,
+                    output_path=tmp_wav,
+                    speech_config=speech_cfg,
+                    previous_interaction_id=None,
+                )
+                synthesized = True
+            except Exception as e:
+                logger.warning("Gemini TTS synthesis call encountered error: %s. Using local neural TTS engine.", e)
+                if os.path.exists(tmp_wav):
+                    os.remove(tmp_wav)
+
+        if not synthesized:
+            synthesize_speech_local(prompt, tmp_wav)
+
+        os.replace(tmp_wav, output_path)
+        mark_speech_cache_fresh(output_path, marker_path=marker)
+        return output_path
+    except Exception:
+        if os.path.exists(tmp_wav):
+            os.remove(tmp_wav)
+        raise
 
 
 def produce_vacation_scene1_bedroom(tts_client: GeminiTTSClient, harness: AudioQCHarness) -> Dict[str, Any]:
@@ -141,6 +206,7 @@ Narrator: He buried it and stayed. I felt him pulse. I came on the sheet, hole c
 
     master_mp3 = str(OUTPUT_DIR / "story1_vacation_scene1_bedroom_master.mp3")
     convert_wav_to_mp3(master_wav, master_mp3)
+    mark_speech_cache_fresh(master_mp3)
 
     qc_res = harness.evaluate_file(master_wav)
     logger.info("Deliverable 1 QC: %s (LUFS: %.1f, Peak: %.1f dBTP)", "PASS" if qc_res.passed_qc else "FAIL", qc_res.integrated_lufs, qc_res.true_peak_dbfs)
@@ -216,6 +282,7 @@ Narrator: [low, voiced] "I'm glad you invited us."
 
     master_mp3 = str(OUTPUT_DIR / "story2_vacation_scene2_arrival_master.mp3")
     convert_wav_to_mp3(master_wav, master_mp3)
+    mark_speech_cache_fresh(master_mp3)
 
     qc_res = harness.evaluate_file(master_wav)
     logger.info("Deliverable 2 QC: %s (LUFS: %.1f, Peak: %.1f dBTP)", "PASS" if qc_res.passed_qc else "FAIL", qc_res.integrated_lufs, qc_res.true_peak_dbfs)
@@ -280,6 +347,7 @@ Narrator: The lights went out. Neither of them moved away.
 
     master_mp3 = str(OUTPUT_DIR / "story3_penthouse_elevator_master.mp3")
     convert_wav_to_mp3(master_wav, master_mp3)
+    mark_speech_cache_fresh(master_mp3)
 
     qc_res = harness.evaluate_file(master_wav)
     logger.info("Deliverable 3 QC: %s (LUFS: %.1f, Peak: %.1f dBTP)", "PASS" if qc_res.passed_qc else "FAIL", qc_res.integrated_lufs, qc_res.true_peak_dbfs)
@@ -339,6 +407,7 @@ Narrator: He pulled him in. Neither of them said stop.
 
     master_mp3 = str(OUTPUT_DIR / "story4_cabin_fever_snowbound_master.mp3")
     convert_wav_to_mp3(master_wav, master_mp3)
+    mark_speech_cache_fresh(master_mp3)
 
     qc_res = harness.evaluate_file(master_wav)
     logger.info("Deliverable 4 QC: %s (LUFS: %.1f, Peak: %.1f dBTP)", "PASS" if qc_res.passed_qc else "FAIL", qc_res.integrated_lufs, qc_res.true_peak_dbfs)
@@ -401,6 +470,7 @@ Narrator: The officer stayed after his shift. He shut the break room door.
 
     master_mp3 = str(OUTPUT_DIR / "story5_late_night_shift_master.mp3")
     convert_wav_to_mp3(master_wav, master_mp3)
+    mark_speech_cache_fresh(master_mp3)
 
     qc_res = harness.evaluate_file(master_wav)
     logger.info("Deliverable 5 QC: %s (LUFS: %.1f, Peak: %.1f dBTP)", "PASS" if qc_res.passed_qc else "FAIL", qc_res.integrated_lufs, qc_res.true_peak_dbfs)

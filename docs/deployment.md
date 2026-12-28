@@ -7,7 +7,7 @@ The production PWA deploys to Cloudflare Workers as a static single-page applica
 ### Configuration (`cloudflare.config.ts`)
 
 - `worker.name`: `"listenuplads"`
-- `worker.compatibilityDate`: `"2026-11-04"`
+- `worker.compatibilityDate`: `"2026-11-10"`
 - `worker.observability.enabled`: `true`
 - `worker.assets.notFoundHandling`: `"single-page-application"`
 
