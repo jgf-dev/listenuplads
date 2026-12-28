@@ -91,7 +91,7 @@ FORBIDDEN_METADATA_SPEAKERS = {
 }
 
 TRANSCRIPT_HEADER_RE = re.compile(r"^\s*#{2,4}\s*TRANSCRIPT\b.*$", re.MULTILINE | re.IGNORECASE)
-VOICE_DIRECTIVE_RE = re.compile(r"\(voice:\s*([A-Za-z0-9_-]+)\)", re.IGNORECASE)
+VOICE_DIRECTIVE_RE = re.compile(r"\([Vv]oice:\s*([A-Za-z0-9_-]+)\)")
 VALID_VOICE_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 SPEAKER_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_ ().'-]{0,28}")
 
@@ -204,32 +204,33 @@ def _register_speaker_alias(speaker_to_gemini: Dict[str, str], sp_raw: str, vc_r
             speaker_to_gemini[alias] = vc_raw
 
 
+def _parse_bullet_voice_line(line_s: str) -> Optional[Tuple[str, str]]:
+    """Parses a single Director's Notes bullet line into (speaker_raw, voice_raw)."""
+    if not line_s or line_s.startswith("#") or line_s[0] not in ("-", "*"):
+        return None
+
+    m_voice = VOICE_DIRECTIVE_RE.search(line_s)
+    if m_voice:
+        sp_raw = line_s[:m_voice.start()].lstrip("*- \t").strip("* ")
+        return (sp_raw, m_voice.group(1).strip()) if sp_raw else None
+
+    if ":" not in line_s:
+        return None
+    left, vc_part = line_s.rsplit(":", 1)
+    vc_raw = vc_part.strip()
+    sp_raw = left.lstrip("*- \t").strip("* ")
+    if sp_raw and VALID_VOICE_NAME_RE.fullmatch(vc_raw) and sp_raw.lower() not in FORBIDDEN_METADATA_SPEAKERS:
+        return sp_raw, vc_raw
+    return None
+
+
 def _extract_speaker_voices(text: str) -> Dict[str, str]:
     """Extracts explicit voice assignments from Director's Notes bullet lines."""
     speaker_to_gemini: Dict[str, str] = {}
     for raw_line in text.splitlines():
-        line_s = raw_line.strip()
-        if not line_s or line_s.startswith("#") or line_s[0] not in ("-", "*"):
-            continue
-
-        m_voice = VOICE_DIRECTIVE_RE.search(line_s)
-        if m_voice:
-            sp_raw = line_s[:m_voice.start()].lstrip("*- \t").strip("* ")
-            if sp_raw:
-                _register_speaker_alias(speaker_to_gemini, sp_raw, m_voice.group(1).strip())
-            continue
-
-        if ":" in line_s:
-            left, vc_part = line_s.rsplit(":", 1)
-            vc_raw = vc_part.strip()
-            sp_raw = left.lstrip("*- \t").strip("* ")
-            if (
-                sp_raw
-                and VALID_VOICE_NAME_RE.fullmatch(vc_raw)
-                and sp_raw.lower() not in FORBIDDEN_METADATA_SPEAKERS
-            ):
-                _register_speaker_alias(speaker_to_gemini, sp_raw, vc_raw)
-
+        parsed = _parse_bullet_voice_line(raw_line.strip())
+        if parsed:
+            _register_speaker_alias(speaker_to_gemini, parsed[0], parsed[1])
     return speaker_to_gemini
 
 
@@ -252,6 +253,38 @@ def _clean_utterance(utterance: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _next_metadata_state(line: str, in_metadata_block: bool) -> bool:
+    """Updates metadata block state based on a markdown heading line."""
+    header_upper = line.lstrip("#").strip().upper()
+    if any(h in header_upper for h in METADATA_HEADER_MARKERS):
+        return True
+    if "TRANSCRIPT" in header_upper:
+        return False
+    return in_metadata_block
+
+
+def _extract_bracketed_speaker(line: str) -> Optional[str]:
+    """Returns speaker name if line is a standalone bracketed speaker tag, else None."""
+    if not (line.startswith("[") and line.endswith("]") and ":" not in line):
+        return None
+    inner = line[1:-1].strip()
+    inner_l = inner.lower()
+    if inner_l in PARALINGUISTIC_BRACKET_CUES or inner_l in FORBIDDEN_METADATA_SPEAKERS:
+        return None
+    return inner
+
+
+def _split_speaker_utterance(line: str, current_speaker: str) -> Tuple[str, str, bool]:
+    """Splits a transcript line into (speaker, utterance, should_skip)."""
+    cand, sep, rest = line.partition(":")
+    cand_s = cand.strip()
+    if sep == ":" and SPEAKER_NAME_RE.fullmatch(cand_s):
+        if cand_s.lower() in FORBIDDEN_METADATA_SPEAKERS:
+            return current_speaker, "", True
+        return cand_s, rest.strip(), False
+    return current_speaker, line, False
+
+
 def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]]:
     """Parses isolated transcript lines into (speaker, cleaned_text, pause_sec) turns."""
     turns: List[Tuple[str, str, float]] = []
@@ -262,39 +295,21 @@ def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]
         line = raw_line.strip()
         if not line or line.startswith("<!--"):
             continue
-
         if line.startswith("#"):
-            header_upper = line.lstrip("#").strip().upper()
-            if any(h in header_upper for h in METADATA_HEADER_MARKERS):
-                in_metadata_block = True
-            elif "TRANSCRIPT" in header_upper:
-                in_metadata_block = False
+            in_metadata_block = _next_metadata_state(line, in_metadata_block)
             continue
-
         if in_metadata_block:
             continue
-
         if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
             continue
 
-        if line.startswith("[") and line.endswith("]") and ":" not in line:
-            inner = line[1:-1].strip()
-            inner_l = inner.lower()
-            if inner_l not in PARALINGUISTIC_BRACKET_CUES and inner_l not in FORBIDDEN_METADATA_SPEAKERS:
-                current_speaker = inner
-                continue
+        bracketed_sp = _extract_bracketed_speaker(line)
+        if bracketed_sp is not None:
+            current_speaker = bracketed_sp
+            continue
 
-        cand, sep, rest = line.partition(":")
-        cand_s = cand.strip()
-        if sep == ":" and SPEAKER_NAME_RE.fullmatch(cand_s):
-            if cand_s.lower() in FORBIDDEN_METADATA_SPEAKERS:
-                continue
-            current_speaker = cand_s
-            utterance = rest.strip()
-        else:
-            utterance = line
-
-        if not utterance:
+        current_speaker, utterance, skip_line = _split_speaker_utterance(line, current_speaker)
+        if skip_line or not utterance:
             continue
 
         pause_after = _compute_pause_after(utterance)
