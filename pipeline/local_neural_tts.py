@@ -528,11 +528,9 @@ def parse_dialogue_turns(
     text = prompt_or_text.strip()
     speaker_to_gemini = _extract_speaker_voices(text)
     transcript_body = isolate_transcript_section(text)
-    has_header = bool(TRANSCRIPT_HEADER_RE.search(text))
     if require_transcript_context:
-        in_transcript = _has_transcript_context(text, speaker_to_gemini, known_speakers)
-        allow_colon_strip = in_transcript
-        allow_unlisted = has_header
+        allow_colon_strip = _has_transcript_context(text, speaker_to_gemini, known_speakers)
+        allow_unlisted = False
     else:
         allow_colon_strip = True
         allow_unlisted = True

@@ -461,10 +461,22 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
                 "Julian: [sighs] Remember this: bring your coat.",
                 known_speakers=["Julian"],
             )
+            client.synthesize("#### TRANSCRIPT\nWarning: stay back.")
+            client.synthesize(
+                "### DIRECTOR'S NOTES\n- Julian (Voice: Algenib): Grounded\n"
+                "#### TRANSCRIPT\nJulian: Stay here.\nWarning: stay back."
+            )
+            client.synthesize(
+                "#### TRANSCRIPT\nJulian: [sighs] Stay here.\nWarning: stay back.",
+                known_speakers=["Julian"],
+            )
 
         self.assertEqual(captured_payloads[0]["text"], "Remember this: bring your coat.")
         self.assertEqual(captured_payloads[1]["text"], "Warning: stay back.")
         self.assertEqual(captured_payloads[2]["text"], "Remember this: bring your coat.")
+        self.assertEqual(captured_payloads[3]["text"], "Warning: stay back.")
+        self.assertEqual(captured_payloads[4]["text"], "Stay here. Warning: stay back.")
+        self.assertEqual(captured_payloads[5]["text"], "Stay here. Warning: stay back.")
 
     def test_local_neural_tts_parses_inline_bracketed_speaker_tags(self):
         transcript = "[A] Hello.\n[B] Good morning.\n[tight] Stay right there."
