@@ -1,4 +1,3 @@
-import posthog from "posthog-js";
 import "./style.css";
 import "./trust/trust.css";
 import { getThemeCssVariables } from "./tokens.ts";
@@ -12,7 +11,7 @@ import {
 } from "./i18n.ts";
 import { CATALOG } from "./catalog.ts";
 import { AudioPlayer } from "./player/audio-player.ts";
-import { initTelemetry } from "./player/telemetry.ts";
+//import { initTelemetry } from "./player/telemetry.ts";
 import { DiscoveryFilters } from "./discovery/DiscoveryFilters.ts";
 import { CheckoutModal } from "./checkout/CheckoutModal.ts";
 import { AgeGateModal } from "./trust/AgeGateModal.ts";
@@ -22,22 +21,6 @@ import {
   StubAgeAssuranceProvider,
   requiredTierForRegion,
 } from "./trust/age-assurance.ts";
-
-const posthogToken = import.meta.env.VITE_PUBLIC_POSTHOG_TOKEN;
-const posthogHost = import.meta.env.VITE_PUBLIC_POSTHOG_HOST;
-
-if (posthogToken && posthogHost) {
-  posthog.init(posthogToken, {
-    api_host: posthogHost,
-    defaults: "2026-05-30",
-    debug: import.meta.env.DEV,
-  });
-  initTelemetry(posthog);
-} else if (import.meta.env.DEV) {
-  console.warn(
-    "[telemetry] VITE_PUBLIC_POSTHOG_TOKEN / VITE_PUBLIC_POSTHOG_HOST not set; running with no-op telemetry.",
-  );
-}
 
 // --- Design tokens: inject the canonical --token-* custom properties once,
 // before first paint. Every surface reads var(--token-*) — no hardcoded hexes.
@@ -62,6 +45,18 @@ app.innerHTML = `
     </div>
   </header>
   <main class="shell__main">
+    <section class="shell__hero" aria-labelledby="shell-hero-title">
+      <img
+        class="shell__hero-image"
+        src="/images/listen-up-lads-promo.jpg"
+        alt=""
+        fetchpriority="high"
+      />
+      <div class="shell__hero-copy">
+        <h1 id="shell-hero-title" class="shell__hero-title" data-shell="promo-title"></h1>
+        <p class="shell__hero-description" data-shell="promo-description"></p>
+      </div>
+    </section>
     <div id="discovery-root"></div>
     <div id="player-root"></div>
     <button type="button" class="shell__vip" data-shell="vip"></button>
@@ -94,6 +89,8 @@ function syncShellStrings(): void {
     if (el) el.textContent = value;
   };
   set("tagline", t("shell.tagline"));
+  set("promo-title", t("shell.promoTitle"));
+  set("promo-description", t("shell.promoDescription"));
   set("footer", t("shell.footer"));
   set("vip", t("shell.unlockVip"));
   set("lang-toggle", t("shell.langSwitchLabel"));
@@ -145,5 +142,4 @@ Object.assign(window, {
   __discovery: discovery,
   __checkout: checkout,
   __setLocale: setLocale,
-  __posthog: posthogToken && posthogHost ? posthog : undefined,
 });

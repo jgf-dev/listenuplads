@@ -13,18 +13,19 @@ Tests:
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 # Ensure pipeline modules are importable
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "pipeline"))
 
-from qc_harness import AudioMetrics, AudioQCHarness, ProductionTarget
+from qc_harness import AudioQCHarness
 from mastering import (
-    generate_synthetic_ambience,
     generate_synthetic_sfx,
     layer_ambience_bed,
     master_single_track,
@@ -34,7 +35,16 @@ from mastering import (
 from openrouter_client import OpenRouterClient
 from fish_audio_client import FishAudioClient
 from gemini_tts_client import GeminiTTSClient
+from local_neural_tts import (
+    LocalTTSUnavailableError,
+    extract_clean_spoken_text,
+    has_local_tts_engine,
+    parse_dialogue_turns,
+)
 from tts_orchestrator import AudioPipelineOrchestrator, SceneSpec
+
+HAS_FFMPEG = shutil.which("ffmpeg") is not None
+HAS_LOCAL_TTS = has_local_tts_engine()
 
 
 class TestAudioPipeline(unittest.TestCase):
@@ -42,6 +52,11 @@ class TestAudioPipeline(unittest.TestCase):
     def setUpClass(cls):
         cls.temp_dir = tempfile.TemporaryDirectory()
         cls.work_dir = pathlib.Path(cls.temp_dir.name)
+        cls.sample_wav = ""
+        cls.ambience_wav = ""
+
+        if not HAS_FFMPEG:
+            return
 
         # Generate a 6-second test WAV file with speech-like modulation using ffmpeg
         cls.sample_wav = str(cls.work_dir / "sample_speech.wav")
@@ -81,6 +96,7 @@ class TestAudioPipeline(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp_dir.cleanup()
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_qc_harness_probe_and_analysis(self):
         harness = AudioQCHarness()
         duration, channels, rate = harness.probe_format(self.sample_wav)
@@ -93,6 +109,7 @@ class TestAudioPipeline(unittest.TestCase):
         self.assertIn("true_peak_dbfs", metrics)
         self.assertIn("loudness_range_lu", metrics)
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_mastering_and_qc_pass(self):
         mastered_wav = str(self.work_dir / "mastered_sample.wav")
         master_single_track(self.sample_wav, mastered_wav, target_lufs=-16.0, true_peak_dbtp=-1.0)
@@ -104,6 +121,7 @@ class TestAudioPipeline(unittest.TestCase):
         self.assertLessEqual(res.true_peak_dbfs, -0.9)
         self.assertTrue(res.passed_qc)
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_stitch_parts(self):
         part1 = str(self.work_dir / "part1.wav")
         part2 = str(self.work_dir / "part2.wav")
@@ -122,6 +140,7 @@ class TestAudioPipeline(unittest.TestCase):
         dur, _, _ = harness.probe_format(stitched_wav)
         self.assertGreater(dur, 2.8)
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_layer_ambience_bed(self):
         mixed_wav = str(self.work_dir / "mixed_layered.wav")
         layer_ambience_bed(self.sample_wav, self.ambience_wav, mixed_wav, duck_amount_db=-14.0)
@@ -175,6 +194,7 @@ Julian: Goodnight, sir.
             speakers = {l.split(":", 1)[0].strip() for l in lines}
             self.assertLessEqual(len(speakers), 2)
 
+    @unittest.skipUnless(HAS_FFMPEG and HAS_LOCAL_TTS, "Requires ffmpeg and a local TTS engine")
     def test_orchestrator_scene_processing(self):
         orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_out"))
         scene = SceneSpec(
@@ -195,6 +215,7 @@ Julian: Goodnight, sir.
         self.assertTrue(os.path.exists(result.final_layered_wav))
         self.assertTrue(result.passed_qc)
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_soundtrack_and_sfx_mixing(self):
         sfx_wav = str(self.work_dir / "test_thud.wav")
         generate_synthetic_sfx(sfx_wav, sfx_type="thud")
@@ -212,6 +233,7 @@ Julian: Goodnight, sir.
         qc = harness.evaluate_file(mixed_out)
         self.assertTrue(qc.passed_qc)
 
+    @unittest.skipUnless(HAS_FFMPEG and HAS_LOCAL_TTS, "Requires ffmpeg and a local TTS engine")
     def test_gender_casting_policy_auto_remapping(self):
         orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_out"))
         scene = SceneSpec(
@@ -229,6 +251,7 @@ Julian: Goodnight, sir.
         # Character voice should have been remapped away from Kore to default male fallback
         self.assertEqual(scene.characters["Narrator"]["voice"], "Zubenelgenubi")
 
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_spectral_balance_and_timbre_drift(self):
         harness = AudioQCHarness()
         low, high, balance = harness.measure_spectral_balance(self.sample_wav)
@@ -272,8 +295,6 @@ Partner: [whispers] Right here.
         self.assertEqual(speech_config[1]["voice"], "Puck")
 
     def test_local_neural_tts_strips_director_notes_and_headers(self):
-        from local_neural_tts import extract_clean_spoken_text, parse_dialogue_turns
-
         prompt = """# SYSTEM PREAMBLE: Synthesize speech ONLY for the transcripts under the #### TRANSCRIPT headers. Do NOT read aloud the section titles, scene descriptions, actor names, or director notes.
 # AUDIO PROFILE: Levi & Ewan
 ## "The Bedroom Hold"
@@ -305,6 +326,58 @@ Ewan: [low, voiced] "Don't fucking move, Levi. I'm close."
             "headers",
         ):
             self.assertNotIn(forbidden, spoken)
+
+    def test_local_neural_tts_avoids_narrator_puck_collision(self):
+        prompt = """# AUDIO PROFILE: Sterling & Devon
+### DIRECTOR'S NOTES
+- Sterling (Voice: Alnilam): Sharp, authoritative executive baritone.
+- Devon (Voice: Puck): Composed rival, equal footing.
+#### TRANSCRIPT
+Narrator: Only the city skyline lit the glass table between us.
+Sterling: [low, voiced] "You fought me on every clause, Devon."
+Devon: [tight] "And you yielded on the last two."
+"""
+        speakers, _ = parse_dialogue_turns(prompt)
+        self.assertEqual(speakers["Sterling"], "am_michael")
+        self.assertEqual(speakers["Devon"], "am_puck")
+        self.assertNotEqual(speakers["Narrator"], speakers["Devon"])
+        self.assertEqual(len(set(speakers.values())), 3)
+
+    def test_local_neural_tts_matches_titled_speakers(self):
+        prompt = """# AUDIO PROFILE: Officer Miller & Dr. Bennett
+### DIRECTOR'S NOTES
+Style:
+- Officer Miller (Voice: Algenib): Uniformed patrol officer, deep teasing tone.
+- Dr. Bennett (Voice: Charon): ER resident, dry playful banter.
+#### TRANSCRIPT
+Narrator: Two in the morning at the trauma ward nurses' station.
+Miller: [low, voiced] "You look like hell tonight, Doc."
+Bennett: [tight] "Flattery won't get you free coffee, Officer."
+"""
+        speakers, _ = parse_dialogue_turns(prompt)
+        self.assertEqual(speakers["Miller"], "am_onyx")
+        self.assertEqual(speakers["Bennett"], "am_echo")
+        self.assertEqual(len(set(speakers.values())), 3)
+
+    def test_render_part_raises_clear_error_without_tts_engine(self):
+        orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_err"))
+        orchestrator.fish_audio.api_key = ""
+        orchestrator.gemini_tts._client = None
+        scene = SceneSpec(
+            scene_id="scene_no_engine",
+            title="No Engine Test",
+            setting="Quiet room",
+            intimacy_level="none",
+            characters={"Julian": {"voice": "Algenib", "profile": "Grounded"}},
+            transcript="Julian: Testing missing engine.",
+        )
+        with patch("local_neural_tts.synthesize_speech_local", side_effect=LocalTTSUnavailableError("missing")):
+            with self.assertRaises(LocalTTSUnavailableError) as ctx:
+                orchestrator.render_part(
+                    1, scene, "Julian: Testing missing engine.", "fish_audio", self.work_dir / "orch_err"
+                )
+        self.assertIn("scene_no_engine", str(ctx.exception))
+        self.assertIn("no local TTS engine", str(ctx.exception))
 
 
 if __name__ == "__main__":

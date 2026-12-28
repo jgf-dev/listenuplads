@@ -13,6 +13,7 @@ Supported Backends:
    and `en_US-lessac-medium.onnx`) with speaker pitch/formant differentiation.
 """
 
+import importlib.util
 import json
 import logging
 import os
@@ -22,10 +23,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import wave
 from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("local_neural_tts")
+
+
+class LocalTTSUnavailableError(RuntimeError):
+    """Raised when no local TTS backend (Kokoro, Piper, or espeak-ng) is available."""
+
 
 # Map canonical Gemini / Casting Matrix male voice archetypes to Kokoro-82M male voices
 GEMINI_TO_KOKORO_VOICE: Dict[str, str] = {
@@ -107,6 +112,50 @@ def extract_clean_spoken_text(prompt_or_text: str) -> str:
     return " ".join(utterance for _, utterance, _ in turns)
 
 
+def _normalize_tokens(name: str) -> List[str]:
+    return [tok.strip(".,").lower() for tok in name.split() if tok.strip(".,")]
+
+
+def _resolve_gemini_voice(speaker: str, speaker_to_gemini: Dict[str, str]) -> Optional[str]:
+    """Resolves a transcript speaker label to an explicit Gemini voice assignment.
+
+    Handles exact matches, case-insensitive matches, `Narrator` aliases, and
+    titled names (e.g. `Officer Miller` / `Dr. Bennett` <-> `Miller` / `Bennett`)
+    when the surname match is unambiguous.
+    """
+    if speaker in speaker_to_gemini:
+        return speaker_to_gemini[speaker]
+
+    sp_lower = speaker.strip().lower()
+    for k, v in speaker_to_gemini.items():
+        if k.strip().lower() == sp_lower:
+            return v
+
+    if sp_lower == "narrator":
+        for k, v in speaker_to_gemini.items():
+            if "narrator" in k.lower():
+                return v
+
+    sp_tokens = _normalize_tokens(speaker)
+    if not sp_tokens:
+        return None
+    sp_last = sp_tokens[-1]
+
+    candidate_voices = set()
+    for k, v in speaker_to_gemini.items():
+        k_tokens = _normalize_tokens(k)
+        if not k_tokens:
+            continue
+        if len(sp_tokens) == 1 and k_tokens[-1] == sp_last:
+            candidate_voices.add(v)
+        elif len(sp_tokens) > 1 and (k_tokens == [sp_last] or k_tokens[-1] == sp_last):
+            candidate_voices.add(v)
+
+    if len(candidate_voices) == 1:
+        return next(iter(candidate_voices))
+    return None
+
+
 def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tuple[str, str, float]]]:
     """Parses a canonical markdown prompt or plain transcript into speaker-attributed turns.
 
@@ -180,7 +229,7 @@ def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tupl
             continue
 
         # Never read bulleted character profile lines (e.g., `- Ewan (Voice: Algenib): ...`)
-        if line.startswith(("- ", "* ")) and ("(Voice:" in line or "**" in line):
+        if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
             continue
 
         # Handle bracketed speaker header on its own line: `[Narrator (Levi)]`
@@ -228,25 +277,26 @@ def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tupl
         if cleaned:
             turns.append((current_speaker, cleaned, pause_after))
 
-    # 4. Map each speaker to a distinct Kokoro male voice
+    # 4. Map each speaker to a distinct Kokoro male voice.
+    # Pre-claim explicit director's-notes voices first so an unmapped Narrator
+    # never steals a character's mapped voice (e.g. `am_puck`).
     speaker_to_kokoro: Dict[str, str] = {}
     used_voices: List[str] = []
+    ordered_speakers = list(dict.fromkeys(sp for sp, _, _ in turns))
 
-    for sp, _, _ in turns:
+    for sp in ordered_speakers:
+        gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
+        if gem_voice and gem_voice in GEMINI_TO_KOKORO_VOICE:
+            mapped = GEMINI_TO_KOKORO_VOICE[gem_voice]
+            if mapped not in used_voices:
+                speaker_to_kokoro[sp] = mapped
+                used_voices.append(mapped)
+
+    for sp in ordered_speakers:
         if sp in speaker_to_kokoro:
             continue
-        gem_voice = speaker_to_gemini.get(sp)
-        if not gem_voice and sp == "Narrator":
-            for k, v in speaker_to_gemini.items():
-                if "narrator" in k.lower():
-                    gem_voice = v
-                    break
-        if gem_voice and gem_voice in GEMINI_TO_KOKORO_VOICE:
-            chosen = GEMINI_TO_KOKORO_VOICE[gem_voice]
-        else:
-            avail = [v for v in KOKORO_MALE_ROTATION if v not in used_voices]
-            chosen = avail[0] if avail else KOKORO_MALE_ROTATION[len(speaker_to_kokoro) % len(KOKORO_MALE_ROTATION)]
-
+        avail = [v for v in KOKORO_MALE_ROTATION if v not in used_voices]
+        chosen = avail[0] if avail else KOKORO_MALE_ROTATION[len(speaker_to_kokoro) % len(KOKORO_MALE_ROTATION)]
         speaker_to_kokoro[sp] = chosen
         used_voices.append(chosen)
 
@@ -255,17 +305,23 @@ def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tupl
 
 def _find_kokoro_python() -> Optional[str]:
     """Finds a Python interpreter that has `kokoro` and `soundfile` installed."""
-    try:
-        import kokoro  # noqa: F401
-        import soundfile  # noqa: F401
+    if importlib.util.find_spec("kokoro") is not None and importlib.util.find_spec("soundfile") is not None:
         return sys.executable
-    except ImportError:
-        pass
 
     for candidate in KOKORO_VENV_CANDIDATES:
         if candidate.exists():
             return str(candidate)
     return None
+
+
+def has_local_tts_engine() -> bool:
+    """Returns True if Kokoro, Piper ONNX, or espeak-ng/espeak is available locally."""
+    if _find_kokoro_python() is not None:
+        return True
+    piper_bin = next((p for p in PIPER_BIN_CANDIDATES if p and os.path.exists(p)), None)
+    if piper_bin and (PIPER_VOICE_DIR / "en_US-ryan-high.onnx").exists():
+        return True
+    return bool(shutil.which("espeak-ng") or shutil.which("espeak"))
 
 
 def _synthesize_with_kokoro_subprocess(
@@ -490,4 +546,4 @@ def synthesize_speech_local(
         logger.info("Synthesized speech via espeak-ng -> %s", output_wav)
         return output_wav
 
-    raise RuntimeError("No local TTS engine (Kokoro, Piper, or espeak-ng) succeeded.")
+    raise LocalTTSUnavailableError("No local TTS engine (Kokoro, Piper, or espeak-ng) succeeded.")

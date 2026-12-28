@@ -31,8 +31,6 @@ try:
     from .fish_audio_client import FishAudioClient
     from .gemini_tts_client import GeminiTTSClient
     from .mastering import (
-        layer_ambience_bed,
-        master_single_track,
         mix_soundtrack_and_sfx,
         stitch_parts,
     )
@@ -42,8 +40,6 @@ except (ImportError, ValueError):
     from fish_audio_client import FishAudioClient
     from gemini_tts_client import GeminiTTSClient
     from mastering import (
-        layer_ambience_bed,
-        master_single_track,
         mix_soundtrack_and_sfx,
         stitch_parts,
     )
@@ -224,9 +220,9 @@ class AudioPipelineOrchestrator:
 
         logger.info("Local neural TTS generation for chunk %d (provider: %s)...", part_idx, provider)
         try:
-            from .local_neural_tts import synthesize_speech_local
+            from .local_neural_tts import LocalTTSUnavailableError, synthesize_speech_local
         except (ImportError, ValueError):
-            from local_neural_tts import synthesize_speech_local
+            from local_neural_tts import LocalTTSUnavailableError, synthesize_speech_local
 
         char_lines = [
             f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
@@ -237,7 +233,14 @@ class AudioPipelineOrchestrator:
             f"### DIRECTOR'S NOTES\nStyle:\n{chr(10).join(char_lines)}\n"
             f"#### TRANSCRIPT\n{chunk_transcript}\n"
         )
-        synthesize_speech_local(prompt_for_local, part_wav, prefer_fast=True)
+        try:
+            synthesize_speech_local(prompt_for_local, part_wav, prefer_fast=True)
+        except RuntimeError as exc:
+            raise LocalTTSUnavailableError(
+                f"Unable to synthesize scene '{scene.scene_id}' chunk {part_idx}: "
+                f"cloud provider '{provider}' is not configured and no local TTS engine "
+                "(Kokoro, Piper ONNX, or espeak-ng) is installed."
+            ) from exc
         return part_wav, None
 
     def process_scene(self, scene: SceneSpec) -> ProductionResult:
