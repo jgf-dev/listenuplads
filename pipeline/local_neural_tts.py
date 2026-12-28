@@ -91,6 +91,36 @@ FORBIDDEN_METADATA_SPEAKERS = {
 }
 
 TRANSCRIPT_HEADER_RE = re.compile(r"^\s*#{2,4}\s*TRANSCRIPT\b.*$", re.MULTILINE | re.IGNORECASE)
+VOICE_DIRECTIVE_RE = re.compile(r"\(voice:\s*([A-Za-z0-9_-]+)\)", re.IGNORECASE)
+VALID_VOICE_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+SPEAKER_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_ ().'-]{0,28}")
+
+METADATA_HEADER_MARKERS = (
+    "SYSTEM PREAMBLE",
+    "AUDIO PROFILE",
+    "THE SCENE",
+    "DIRECTOR'S NOTES",
+    "SAMPLE CONTEXT",
+)
+
+PARALINGUISTIC_BRACKET_CUES = {
+    "low, voiced",
+    "tight",
+    "breath catch",
+    "heavy breath",
+    "pant",
+    "sighs",
+    "gasp",
+    "deep breath",
+    "short pause",
+    "medium pause",
+    "long pause",
+    "slow",
+    "groan",
+    "chuckles",
+    "adoration",
+    "interest",
+}
 
 
 def isolate_transcript_section(prompt_or_text: str) -> str:
@@ -116,6 +146,23 @@ def _normalize_tokens(name: str) -> List[str]:
     return [tok.strip(".,").lower() for tok in name.split() if tok.strip(".,")]
 
 
+def _match_by_surname(speaker: str, speaker_to_gemini: Dict[str, str]) -> Optional[str]:
+    sp_tokens = _normalize_tokens(speaker)
+    if not sp_tokens:
+        return None
+    sp_last = sp_tokens[-1]
+
+    candidate_voices = set()
+    for k, v in speaker_to_gemini.items():
+        k_tokens = _normalize_tokens(k)
+        if k_tokens and k_tokens[-1] == sp_last:
+            candidate_voices.add(v)
+
+    if len(candidate_voices) == 1:
+        return next(iter(candidate_voices))
+    return None
+
+
 def _resolve_gemini_voice(speaker: str, speaker_to_gemini: Dict[str, str]) -> Optional[str]:
     """Resolves a transcript speaker label to an explicit Gemini voice assignment.
 
@@ -127,33 +174,162 @@ def _resolve_gemini_voice(speaker: str, speaker_to_gemini: Dict[str, str]) -> Op
         return speaker_to_gemini[speaker]
 
     sp_lower = speaker.strip().lower()
-    for k, v in speaker_to_gemini.items():
-        if k.strip().lower() == sp_lower:
-            return v
+    exact_ci = next(
+        (v for k, v in speaker_to_gemini.items() if k.strip().lower() == sp_lower),
+        None,
+    )
+    if exact_ci is not None:
+        return exact_ci
 
     if sp_lower == "narrator":
-        for k, v in speaker_to_gemini.items():
-            if "narrator" in k.lower():
-                return v
+        narrator_voice = next(
+            (v for k, v in speaker_to_gemini.items() if "narrator" in k.lower()),
+            None,
+        )
+        if narrator_voice is not None:
+            return narrator_voice
 
-    sp_tokens = _normalize_tokens(speaker)
-    if not sp_tokens:
-        return None
-    sp_last = sp_tokens[-1]
+    return _match_by_surname(speaker, speaker_to_gemini)
 
-    candidate_voices = set()
-    for k, v in speaker_to_gemini.items():
-        k_tokens = _normalize_tokens(k)
-        if not k_tokens:
+
+def _register_speaker_alias(speaker_to_gemini: Dict[str, str], sp_raw: str, vc_raw: str) -> None:
+    """Stores a speaker -> Gemini voice mapping plus parenthesized alias if present."""
+    speaker_to_gemini[sp_raw] = vc_raw
+    if "(" in sp_raw and ")" in sp_raw:
+        base = sp_raw.split("(", 1)[0].strip()
+        alias = sp_raw.split("(", 1)[1].split(")", 1)[0].strip()
+        if base:
+            speaker_to_gemini[base] = vc_raw
+        if alias:
+            speaker_to_gemini[alias] = vc_raw
+
+
+def _extract_speaker_voices(text: str) -> Dict[str, str]:
+    """Extracts explicit voice assignments from Director's Notes bullet lines."""
+    speaker_to_gemini: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line_s = raw_line.strip()
+        if not line_s or line_s.startswith("#") or line_s[0] not in ("-", "*"):
             continue
-        if len(sp_tokens) == 1 and k_tokens[-1] == sp_last:
-            candidate_voices.add(v)
-        elif len(sp_tokens) > 1 and (k_tokens == [sp_last] or k_tokens[-1] == sp_last):
-            candidate_voices.add(v)
 
-    if len(candidate_voices) == 1:
-        return next(iter(candidate_voices))
-    return None
+        m_voice = VOICE_DIRECTIVE_RE.search(line_s)
+        if m_voice:
+            sp_raw = line_s[:m_voice.start()].lstrip("*- \t").strip("* ")
+            if sp_raw:
+                _register_speaker_alias(speaker_to_gemini, sp_raw, m_voice.group(1).strip())
+            continue
+
+        if ":" in line_s:
+            left, vc_part = line_s.rsplit(":", 1)
+            vc_raw = vc_part.strip()
+            sp_raw = left.lstrip("*- \t").strip("* ")
+            if (
+                sp_raw
+                and VALID_VOICE_NAME_RE.fullmatch(vc_raw)
+                and sp_raw.lower() not in FORBIDDEN_METADATA_SPEAKERS
+            ):
+                _register_speaker_alias(speaker_to_gemini, sp_raw, vc_raw)
+
+    return speaker_to_gemini
+
+
+def _compute_pause_after(utterance: str) -> float:
+    """Determines trailing pause duration from inline paralinguistic cues."""
+    cues = [c.lower().strip() for c in INLINE_CUE_RE.findall(utterance)]
+    if any("long pause" in c for c in cues):
+        return 0.75
+    if any("medium pause" in c for c in cues):
+        return 0.50
+    if any(c in ("heavy breath", "deep breath", "sighs", "pant") for c in cues):
+        return 0.40
+    return 0.28
+
+
+def _clean_utterance(utterance: str) -> str:
+    """Strips inline bracketed cues and quote punctuation while keeping apostrophes."""
+    cleaned = INLINE_CUE_RE.sub(" ", utterance)
+    cleaned = cleaned.replace('"', " ").replace("“", " ").replace("”", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_transcript_lines(transcript_body: str) -> List[Tuple[str, str, float]]:
+    """Parses isolated transcript lines into (speaker, cleaned_text, pause_sec) turns."""
+    turns: List[Tuple[str, str, float]] = []
+    current_speaker = "Narrator"
+    in_metadata_block = False
+
+    for raw_line in transcript_body.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("<!--"):
+            continue
+
+        if line.startswith("#"):
+            header_upper = line.lstrip("#").strip().upper()
+            if any(h in header_upper for h in METADATA_HEADER_MARKERS):
+                in_metadata_block = True
+            elif "TRANSCRIPT" in header_upper:
+                in_metadata_block = False
+            continue
+
+        if in_metadata_block:
+            continue
+
+        if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
+            continue
+
+        if line.startswith("[") and line.endswith("]") and ":" not in line:
+            inner = line[1:-1].strip()
+            inner_l = inner.lower()
+            if inner_l not in PARALINGUISTIC_BRACKET_CUES and inner_l not in FORBIDDEN_METADATA_SPEAKERS:
+                current_speaker = inner
+                continue
+
+        cand, sep, rest = line.partition(":")
+        cand_s = cand.strip()
+        if sep == ":" and SPEAKER_NAME_RE.fullmatch(cand_s):
+            if cand_s.lower() in FORBIDDEN_METADATA_SPEAKERS:
+                continue
+            current_speaker = cand_s
+            utterance = rest.strip()
+        else:
+            utterance = line
+
+        if not utterance:
+            continue
+
+        pause_after = _compute_pause_after(utterance)
+        cleaned = _clean_utterance(utterance)
+        if cleaned:
+            turns.append((current_speaker, cleaned, pause_after))
+
+    return turns
+
+
+def _assign_kokoro_voices(
+    turns: List[Tuple[str, str, float]],
+    speaker_to_gemini: Dict[str, str],
+) -> Dict[str, str]:
+    """Maps speakers to distinct Kokoro voices, pre-claiming explicit assignments first."""
+    speaker_to_kokoro: Dict[str, str] = {}
+    used_voices: List[str] = []
+    ordered_speakers = list(dict.fromkeys(sp for sp, _, _ in turns))
+
+    for sp in ordered_speakers:
+        gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
+        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice) if gem_voice else None
+        if mapped and mapped not in used_voices:
+            speaker_to_kokoro[sp] = mapped
+            used_voices.append(mapped)
+
+    for sp in ordered_speakers:
+        if sp in speaker_to_kokoro:
+            continue
+        avail = [v for v in KOKORO_MALE_ROTATION if v not in used_voices]
+        chosen = avail[0] if avail else KOKORO_MALE_ROTATION[len(speaker_to_kokoro) % len(KOKORO_MALE_ROTATION)]
+        speaker_to_kokoro[sp] = chosen
+        used_voices.append(chosen)
+
+    return speaker_to_kokoro
 
 
 def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tuple[str, str, float]]]:
@@ -168,138 +344,10 @@ def parse_dialogue_turns(prompt_or_text: str) -> Tuple[Dict[str, str], List[Tupl
         where each turn is (speaker_name, spoken_text, pause_after_sec).
     """
     text = prompt_or_text.strip()
-    speaker_to_gemini: Dict[str, str] = {}
-
-    # 1. Extract explicit voice assignments from markdown notes:
-    #    e.g., `- Ewan (Voice: Algenib): ...` or `- **Narrator (Levi)**: puck`
-    for raw_line in text.splitlines():
-        line_s = raw_line.strip()
-        if not line_s or line_s.startswith("#"):
-            continue
-        m1 = re.search(r"[\*\-]\s*\*{0,2}(.+?)\*{0,2}\s*\([Vv]oice:\s*([A-Za-z0-9_-]+)\)", line_s)
-        if m1:
-            sp_raw = m1.group(1).strip()
-            vc_raw = m1.group(2).strip()
-            speaker_to_gemini[sp_raw] = vc_raw
-            if "(" in sp_raw and ")" in sp_raw:
-                base = sp_raw.split("(", 1)[0].strip()
-                alias = sp_raw.split("(", 1)[1].split(")", 1)[0].strip()
-                speaker_to_gemini[base] = vc_raw
-                speaker_to_gemini[alias] = vc_raw
-            continue
-
-        m2 = re.search(r"^[\*\-]\s*\*{0,2}(.+?)\*{0,2}\s*:\s*([A-Za-z0-9_-]+)\s*$", line_s)
-        if m2:
-            sp_raw = m2.group(1).strip()
-            vc_raw = m2.group(2).strip()
-            if sp_raw.lower() not in FORBIDDEN_METADATA_SPEAKERS:
-                speaker_to_gemini[sp_raw] = vc_raw
-                if "(" in sp_raw and ")" in sp_raw:
-                    base = sp_raw.split("(", 1)[0].strip()
-                    alias = sp_raw.split("(", 1)[1].split(")", 1)[0].strip()
-                    speaker_to_gemini[base] = vc_raw
-                    speaker_to_gemini[alias] = vc_raw
-
-    # 2. Isolate the transcript section using line-anchored regex
+    speaker_to_gemini = _extract_speaker_voices(text)
     transcript_body = isolate_transcript_section(text)
-
-    # 3. Parse line-by-line turns, strictly skipping any residual directive/profile lines
-    turns: List[Tuple[str, str, float]] = []
-    current_speaker = "Narrator"
-    in_metadata_block = False
-
-    for raw_line in transcript_body.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("<!--"):
-            continue
-
-        # Check for markdown section headers
-        if line.startswith("#"):
-            header_upper = line.lstrip("#").strip().upper()
-            if any(
-                h in header_upper
-                for h in ("SYSTEM PREAMBLE", "AUDIO PROFILE", "THE SCENE", "DIRECTOR'S NOTES", "SAMPLE CONTEXT")
-            ):
-                in_metadata_block = True
-            elif "TRANSCRIPT" in header_upper:
-                in_metadata_block = False
-            continue
-
-        if in_metadata_block:
-            continue
-
-        # Never read bulleted character profile lines (e.g., `- Ewan (Voice: Algenib): ...`)
-        if line.startswith(("- ", "* ")) and ("(voice:" in line.lower() or "**" in line):
-            continue
-
-        # Handle bracketed speaker header on its own line: `[Narrator (Levi)]`
-        if line.startswith("[") and line.endswith("]") and ":" not in line:
-            inner = line[1:-1].strip()
-            if inner.lower() not in (
-                "low, voiced", "tight", "breath catch", "heavy breath", "pant",
-                "sighs", "gasp", "deep breath", "short pause", "medium pause",
-                "long pause", "slow", "groan", "chuckles", "adoration", "interest",
-            ) and inner.lower() not in FORBIDDEN_METADATA_SPEAKERS:
-                current_speaker = inner
-                continue
-
-        # Standard `Speaker: text` line
-        m_sp = re.match(r"^([A-Za-z][A-Za-z0-9_ ().'-]{0,28}):\s*(.*)$", line)
-        if m_sp:
-            candidate_speaker = m_sp.group(1).strip()
-            utterance = m_sp.group(2).strip()
-            # Filter out metadata keys like `Style:`, `Pace:`, `Accent:`, `Setting:`
-            if candidate_speaker.lower() in FORBIDDEN_METADATA_SPEAKERS:
-                continue
-            current_speaker = candidate_speaker
-        else:
-            utterance = line
-
-        if not utterance:
-            continue
-
-        # Determine pause duration from paralinguistic cues before stripping them
-        pause_after = 0.28
-        cues = [c.lower().strip() for c in INLINE_CUE_RE.findall(utterance)]
-        if any("long pause" in c for c in cues):
-            pause_after = 0.75
-        elif any("medium pause" in c for c in cues):
-            pause_after = 0.50
-        elif any(c in ("heavy breath", "deep breath", "sighs", "pant") for c in cues):
-            pause_after = 0.40
-
-        # Strip bracketed stage directions so TTS never reads "[low, voiced]" aloud
-        cleaned = INLINE_CUE_RE.sub(" ", utterance)
-        # Strip quotation marks while preserving internal apostrophes
-        cleaned = cleaned.replace('"', " ").replace("“", " ").replace("”", " ")
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
-        if cleaned:
-            turns.append((current_speaker, cleaned, pause_after))
-
-    # 4. Map each speaker to a distinct Kokoro male voice.
-    # Pre-claim explicit director's-notes voices first so an unmapped Narrator
-    # never steals a character's mapped voice (e.g. `am_puck`).
-    speaker_to_kokoro: Dict[str, str] = {}
-    used_voices: List[str] = []
-    ordered_speakers = list(dict.fromkeys(sp for sp, _, _ in turns))
-
-    for sp in ordered_speakers:
-        gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
-        if gem_voice and gem_voice in GEMINI_TO_KOKORO_VOICE:
-            mapped = GEMINI_TO_KOKORO_VOICE[gem_voice]
-            if mapped not in used_voices:
-                speaker_to_kokoro[sp] = mapped
-                used_voices.append(mapped)
-
-    for sp in ordered_speakers:
-        if sp in speaker_to_kokoro:
-            continue
-        avail = [v for v in KOKORO_MALE_ROTATION if v not in used_voices]
-        chosen = avail[0] if avail else KOKORO_MALE_ROTATION[len(speaker_to_kokoro) % len(KOKORO_MALE_ROTATION)]
-        speaker_to_kokoro[sp] = chosen
-        used_voices.append(chosen)
-
+    turns = _parse_transcript_lines(transcript_body)
+    speaker_to_kokoro = _assign_kokoro_voices(turns, speaker_to_gemini)
     return speaker_to_kokoro, turns
 
 

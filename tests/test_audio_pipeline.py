@@ -216,6 +216,35 @@ Julian: Goodnight, sir.
         self.assertTrue(result.passed_qc)
 
     @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
+    def test_orchestrator_scene_processing_mocked_local_tts(self):
+        def _fake_local_tts(_prompt, output_wav, speed=0.94, prefer_fast=False):
+            os.makedirs(os.path.dirname(output_wav), exist_ok=True)
+            shutil.copy2(self.sample_wav, output_wav)
+            return output_wav
+
+        orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_mock"))
+        orchestrator.fish_audio.api_key = ""
+        orchestrator.gemini_tts._client = None
+        scene = SceneSpec(
+            scene_id="scene_mock_001",
+            title="Late Night Study",
+            setting="A quiet dorm room late at night.",
+            intimacy_level="medium",
+            characters={
+                "Julian": {"voice": "Enceladus", "profile": "Soft and thoughtful"},
+                "Marcus": {"voice": "Algenib", "profile": "Warm and protective"},
+            },
+            transcript="Julian: Hey Marcus, did you finish the assignment?\nMarcus: Just wrapping it up now.",
+            ambience_path=self.ambience_wav,
+        )
+        with patch("local_neural_tts.synthesize_speech_local", side_effect=_fake_local_tts):
+            result = orchestrator.process_scene(scene)
+        self.assertEqual(result.scene_id, "scene_mock_001")
+        self.assertTrue(os.path.exists(result.stitched_master_wav))
+        self.assertTrue(os.path.exists(result.final_layered_wav))
+        self.assertTrue(result.passed_qc)
+
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
     def test_soundtrack_and_sfx_mixing(self):
         sfx_wav = str(self.work_dir / "test_thud.wav")
         generate_synthetic_sfx(sfx_wav, sfx_type="thud")
@@ -249,6 +278,31 @@ Julian: Goodnight, sir.
         result = orchestrator.process_scene(scene)
         self.assertEqual(result.scene_id, "scene_gender_test")
         # Character voice should have been remapped away from Kore to default male fallback
+        self.assertEqual(scene.characters["Narrator"]["voice"], "Zubenelgenubi")
+
+    @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
+    def test_gender_casting_policy_auto_remapping_mocked(self):
+        def _fake_local_tts(_prompt, output_wav, speed=0.94, prefer_fast=False):
+            os.makedirs(os.path.dirname(output_wav), exist_ok=True)
+            shutil.copy2(self.sample_wav, output_wav)
+            return output_wav
+
+        orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_gender_mock"))
+        orchestrator.fish_audio.api_key = ""
+        orchestrator.gemini_tts._client = None
+        scene = SceneSpec(
+            scene_id="scene_gender_mock",
+            title="Male Character Remap Test",
+            setting="Locker room",
+            intimacy_level="none",
+            characters={
+                "Narrator": {"voice": "Kore", "profile": "Erroneously assigned female voice"},
+            },
+            transcript="Narrator: Testing male voice enforcement.",
+        )
+        with patch("local_neural_tts.synthesize_speech_local", side_effect=_fake_local_tts):
+            result = orchestrator.process_scene(scene)
+        self.assertEqual(result.scene_id, "scene_gender_mock")
         self.assertEqual(scene.characters["Narrator"]["voice"], "Zubenelgenubi")
 
     @unittest.skipUnless(HAS_FFMPEG, "Requires ffmpeg")
