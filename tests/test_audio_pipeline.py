@@ -530,14 +530,51 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
     def test_piper_pitch_presets_independent_of_speaker_order(self):
         import local_neural_tts
 
-        self.assertEqual(
-            local_neural_tts._speaker_pitch_for_voice("am_puck"),
-            local_neural_tts._speaker_pitch_for_voice("am_puck"),
-        )
-        p1 = local_neural_tts._speaker_pitch_for_voice("am_puck")
-        p2 = local_neural_tts._speaker_pitch_for_voice("am_echo")
-        self.assertEqual(p1, 1.0)
-        self.assertNotEqual(p1, p2)
+        piper_bin = str(self.work_dir / "fake_piper_pitch")
+        pathlib.Path(piper_bin).write_text("#!/bin/sh\n", encoding="utf-8")
+        voice_dir = self.work_dir / "piper_voices_pitch"
+        voice_dir.mkdir(exist_ok=True)
+        (voice_dir / "en_US-ryan-high.onnx").write_bytes(b"onnx")
+
+        recorded_filters = []
+
+        class _ProcRes:
+            returncode = 0
+            stderr = ""
+
+        def _fake_run(cmd, **_kwargs):
+            if cmd[0] == piper_bin:
+                out_idx = cmd.index("--output_file") + 1
+                pathlib.Path(cmd[out_idx]).write_bytes(b"RIFF" + b"0" * 2500)
+            elif cmd[0] == "ffmpeg" and "-af" in cmd:
+                recorded_filters.append(cmd[cmd.index("-af") + 1])
+            elif cmd[0] == "ffmpeg":
+                pathlib.Path(cmd[-1]).write_bytes(b"RIFF" + b"0" * 3000)
+            return _ProcRes()
+
+        with (
+            patch.object(local_neural_tts, "PIPER_BIN_CANDIDATES", [piper_bin]),
+            patch.object(local_neural_tts, "PIPER_VOICE_DIR", voice_dir),
+            patch("local_neural_tts.subprocess.run", side_effect=_fake_run),
+        ):
+            ok1 = local_neural_tts._synthesize_with_piper(
+                {"Narrator": "am_puck", "Ewan": "am_echo"},
+                [("Narrator", "Line 1", 0.2), ("Ewan", "Line 2", 0.2)],
+                str(self.work_dir / "order1.wav"),
+            )
+            ok2 = local_neural_tts._synthesize_with_piper(
+                {"Ewan": "am_echo", "Narrator": "am_puck"},
+                [("Ewan", "Line 2", 0.2), ("Narrator", "Line 1", 0.2)],
+                str(self.work_dir / "order2.wav"),
+            )
+
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        # Narrator is index 0 in order1 and index 1 in order2; pitch multiplier must remain 1.000
+        self.assertIn("asetrate=22050*1.000", recorded_filters[0])
+        self.assertIn("asetrate=22050*1.000", recorded_filters[3])
+        self.assertIn("asetrate=22050*0.880", recorded_filters[1])
+        self.assertIn("asetrate=22050*0.880", recorded_filters[2])
 
     def test_piper_rejects_incomplete_turn_and_falls_back_on_error(self):
         import local_neural_tts

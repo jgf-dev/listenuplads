@@ -283,6 +283,28 @@ Adrian: [low, voiced] "Take a breath with me. Ready when you are."
 ]
 
 
+def _ensure_dialogue_wav(
+    work_dir: pathlib.Path,
+    dialogue_wav: pathlib.Path,
+    prompt: str,
+    force: bool,
+) -> None:
+    """Synthesizes dialogue_wav atomically via a temp file when missing, stale, or forced."""
+    if not force and is_speech_cache_fresh(dialogue_wav, min_bytes=1000):
+        return
+    tmp_dialogue = work_dir / f"{dialogue_wav.stem}.tmp{dialogue_wav.suffix}"
+    if tmp_dialogue.exists():
+        tmp_dialogue.unlink()
+    try:
+        synthesize_speech_local(prompt, str(tmp_dialogue), speed=0.92)
+        os.replace(tmp_dialogue, dialogue_wav)
+        mark_speech_cache_fresh(dialogue_wav)
+    except Exception:
+        if tmp_dialogue.exists():
+            tmp_dialogue.unlink()
+        raise
+
+
 def render_spoken_scene_mp3(
     mp3_path: pathlib.Path,
     ambience_type: str,
@@ -310,18 +332,7 @@ def render_spoken_scene_mp3(
     ambience_wav = work_dir / "ambience.wav"
     master_wav = work_dir / f"{mp3_path.stem}.wav"
 
-    if force or not is_speech_cache_fresh(dialogue_wav, min_bytes=1000):
-        tmp_dialogue = work_dir / f"{dialogue_wav.stem}.tmp{dialogue_wav.suffix}"
-        if tmp_dialogue.exists():
-            tmp_dialogue.unlink()
-        try:
-            synthesize_speech_local(prompt, str(tmp_dialogue), speed=0.92)
-            os.replace(tmp_dialogue, dialogue_wav)
-            mark_speech_cache_fresh(dialogue_wav)
-        except Exception:
-            if tmp_dialogue.exists():
-                tmp_dialogue.unlink()
-            raise
+    _ensure_dialogue_wav(work_dir, dialogue_wav, prompt, force)
 
     generate_synthetic_ambience(str(ambience_wav), duration_sec=45.0, ambience_type=ambience_type)
 

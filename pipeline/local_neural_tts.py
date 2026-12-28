@@ -73,7 +73,6 @@ VOICE_PITCH_PRESETS: Dict[str, float] = {
 
 # Inline paralinguistic cues and stage directions to strip or convert to natural pauses
 INLINE_CUE_RE = re.compile(r"\[([^\]]+)\]")
-LEADING_BRACKET_TAG_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 
 KOKORO_VENV_CANDIDATES = [
     pathlib.Path("/mnt/1tb-nvme/gitext/voice/story-voice/.venv/bin/python"),
@@ -297,11 +296,13 @@ def _next_metadata_state(line: str, in_metadata_block: bool) -> bool:
 
 def _extract_leading_bracketed_speaker(line: str) -> Tuple[Optional[str], str]:
     """Returns (speaker_name, trailing_text) if line starts with a bracketed speaker tag."""
-    m = LEADING_BRACKET_TAG_RE.match(line)
-    if not m:
+    if not line.startswith("["):
         return None, line
-    inner = m.group(1).strip()
-    rest = m.group(2).strip()
+    end_idx = line.find("]", 1)
+    if end_idx == -1:
+        return None, line
+    inner = line[1:end_idx].strip()
+    rest = line[end_idx + 1:].strip()
     inner_l = inner.lower()
     if (
         not inner
@@ -444,6 +445,46 @@ def _parse_transcript_lines(
     return turns
 
 
+def _apply_voice_overrides(
+    ordered_speakers: List[str],
+    voice_overrides: Optional[Dict[str, str]],
+    speaker_to_kokoro: Dict[str, str],
+    used_voices: List[str],
+) -> None:
+    """Applies scene-level preassigned voices and marks them as used."""
+    if not voice_overrides:
+        return
+    for vc in voice_overrides.values():
+        if vc not in used_voices:
+            used_voices.append(vc)
+    for sp in ordered_speakers:
+        resolved = _resolve_gemini_voice(sp, voice_overrides)
+        if resolved:
+            speaker_to_kokoro[sp] = resolved
+
+
+def _claim_explicit_voices(
+    ordered_speakers: List[str],
+    speaker_to_gemini: Dict[str, str],
+    speaker_to_kokoro: Dict[str, str],
+    used_voices: List[str],
+) -> None:
+    """Assigns explicit Gemini->Kokoro voices and reserves silent scene characters' voices."""
+    for sp in ordered_speakers:
+        if sp in speaker_to_kokoro:
+            continue
+        gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
+        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice) if gem_voice else None
+        if mapped and mapped not in used_voices:
+            speaker_to_kokoro[sp] = mapped
+            used_voices.append(mapped)
+
+    for gem_voice in speaker_to_gemini.values():
+        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice)
+        if mapped and mapped not in used_voices:
+            used_voices.append(mapped)
+
+
 def _assign_kokoro_voices(
     turns: List[Tuple[str, str, float]],
     speaker_to_gemini: Dict[str, str],
@@ -454,29 +495,8 @@ def _assign_kokoro_voices(
     used_voices: List[str] = []
     ordered_speakers = list(dict.fromkeys(sp for sp, _, _ in turns))
 
-    if voice_overrides:
-        for sp, vc in voice_overrides.items():
-            if vc not in used_voices:
-                used_voices.append(vc)
-        for sp in ordered_speakers:
-            resolved = _resolve_gemini_voice(sp, voice_overrides)
-            if resolved:
-                speaker_to_kokoro[sp] = resolved
-
-    for sp in ordered_speakers:
-        if sp in speaker_to_kokoro:
-            continue
-        gem_voice = _resolve_gemini_voice(sp, speaker_to_gemini)
-        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice) if gem_voice else None
-        if mapped and mapped not in used_voices:
-            speaker_to_kokoro[sp] = mapped
-            used_voices.append(mapped)
-
-    # Reserve explicit voices declared for other scene characters not speaking in this chunk
-    for gem_voice in speaker_to_gemini.values():
-        mapped = GEMINI_TO_KOKORO_VOICE.get(gem_voice)
-        if mapped and mapped not in used_voices:
-            used_voices.append(mapped)
+    _apply_voice_overrides(ordered_speakers, voice_overrides, speaker_to_kokoro, used_voices)
+    _claim_explicit_voices(ordered_speakers, speaker_to_gemini, speaker_to_kokoro, used_voices)
 
     for sp in ordered_speakers:
         if sp in speaker_to_kokoro:
