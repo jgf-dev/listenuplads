@@ -533,11 +533,22 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
             patch.dict(os.environ, clean_env, clear=True),
             patch("local_neural_tts.subprocess.run", side_effect=_fake_run),
         ):
-            ok = local_neural_tts._synthesize_with_kokoro_subprocess(
+            ok_unset = local_neural_tts._synthesize_with_kokoro_subprocess(
                 sys.executable, {"Narrator": "am_puck"}, [("Narrator", "Hi", 0.2)], out_wav
             )
-        self.assertTrue(ok)
+        self.assertTrue(ok_unset)
         self.assertNotIn("HF_HOME", captured_envs[0])
+
+        sentinel_hf_home = str(self.work_dir / "sentinel_hf_home")
+        with (
+            patch.dict(os.environ, {**clean_env, "HF_HOME": sentinel_hf_home}, clear=True),
+            patch("local_neural_tts.subprocess.run", side_effect=_fake_run),
+        ):
+            ok_set = local_neural_tts._synthesize_with_kokoro_subprocess(
+                sys.executable, {"Narrator": "am_puck"}, [("Narrator", "Hi", 0.2)], out_wav
+            )
+        self.assertTrue(ok_set)
+        self.assertEqual(captured_envs[1].get("HF_HOME"), sentinel_hf_home)
 
     def test_piper_pitch_presets_independent_of_speaker_order(self):
         import local_neural_tts
