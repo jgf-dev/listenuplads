@@ -99,26 +99,24 @@ test("serveDir rejects non-local Host headers with 403", async () => {
 
 test("serveDir blocks traversal, NUL bytes, malformed encoding, directories, and symlink escapes", async () => {
   await withServedTempDir(async ({ port }) => {
-    const traversal = await rawGet(port, "/../outside.txt");
-    assert.equal(traversal.statusCode, 404);
+    // Use percent-encoded slashes (%2f) with %2e so WHATWG `new URL(...).pathname`
+    // does not normalize dot segments away before `decodeURIComponent` -> `resolveSafeFile`.
+    const blockedCases = [
+      ["encoded slash traversal", "/%2e%2e%2foutside.txt", 404],
+      ["encoded traversal to existing file", "/%2e%2e%2finside.txt", 404],
+      ["nested encoded traversal to existing file", "/sub/%2e%2e%2finside.txt", 404],
+      ["encoded dot segment to existing file", "/%2e%2finside.txt", 404],
+      ["NUL byte", "/%00", 404],
+      ["malformed percent-encoding", "/%E0%A4%A", 400],
+      ["directory path", "/sub", 404],
+      ["symlink to outside file", "/link-outside.txt", 404],
+      ["symlink to outside dir", "/dir-outside/outside.txt", 404],
+    ];
 
-    const encodedTraversal = await rawGet(port, "/%2e%2e/outside.txt");
-    assert.equal(encodedTraversal.statusCode, 404);
-
-    const nulByte = await rawGet(port, "/%00");
-    assert.equal(nulByte.statusCode, 404);
-
-    const malformed = await rawGet(port, "/%E0%A4%A");
-    assert.equal(malformed.statusCode, 400);
-
-    const directory = await rawGet(port, "/sub");
-    assert.equal(directory.statusCode, 404);
-
-    const symlinkFile = await rawGet(port, "/link-outside.txt");
-    assert.equal(symlinkFile.statusCode, 404);
-
-    const symlinkDir = await rawGet(port, "/dir-outside/outside.txt");
-    assert.equal(symlinkDir.statusCode, 404);
+    for (const [label, path, expectedStatus] of blockedCases) {
+      const res = await rawGet(port, path);
+      assert.equal(res.statusCode, expectedStatus, `${label} (${path})`);
+    }
 
     const insideSymlink = await rawGet(port, "/link-inside.txt");
     assert.equal(insideSymlink.statusCode, 200);
