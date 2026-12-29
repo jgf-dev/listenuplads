@@ -478,6 +478,44 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
         self.assertEqual(captured_payloads[4]["text"], "Stay here. Warning: stay back.")
         self.assertEqual(captured_payloads[5]["text"], "Stay here. Warning: stay back.")
 
+    def test_fish_audio_skips_empty_after_stripping(self):
+        client = FishAudioClient(api_key="test-key")
+        out_wav = self.work_dir / "should_not_exist.wav"
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            res_cue_only = client.synthesize(
+                "Julian: [sighs]",
+                output_path=str(out_wav),
+                known_speakers=["Julian"],
+            )
+            res_metadata_only = client.synthesize(
+                "### DIRECTOR'S NOTES\n- Julian (Voice: Algenib): Grounded\n#### TRANSCRIPT\n[sighs]",
+                output_path=str(out_wav),
+            )
+
+        self.assertEqual(res_cue_only, b"")
+        self.assertEqual(res_metadata_only, b"")
+        self.assertFalse(out_wav.exists())
+        mock_urlopen.assert_not_called()
+
+        orchestrator = AudioPipelineOrchestrator(output_dir=str(self.work_dir / "orch_empty"))
+        orchestrator.fish_audio.api_key = "test-key"
+        scene = SceneSpec(
+            scene_id="scene_empty_chunk",
+            title="Empty Chunk",
+            setting="Room",
+            intimacy_level="none",
+            characters={"Julian": {"voice": "Algenib", "profile": "Grounded"}},
+            transcript="Julian: [sighs]",
+        )
+        with patch("urllib.request.urlopen") as mock_orch_urlopen:
+            part_path, next_id = orchestrator.render_part(
+                1, scene, "Julian: [sighs]", "fish_audio", self.work_dir / "orch_empty"
+            )
+        self.assertIsNone(part_path)
+        self.assertIsNone(next_id)
+        mock_orch_urlopen.assert_not_called()
+
     def test_local_neural_tts_parses_inline_bracketed_speaker_tags(self):
         transcript = "[A] Hello.\n[B] Good morning.\n[tight] Stay right there."
         speakers, turns = parse_dialogue_turns(transcript)
@@ -715,10 +753,16 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
         self.assertFalse(mp3_path.with_name(".track.tmp.mp3").exists())
 
     def test_orchestrator_preserves_scene_voice_assignments_across_chunks(self):
+        captured_prompts = []
         captured_overrides = []
+        resolved_chunk_voices = []
 
         def _fake_synth(_prompt, out_wav, **_kwargs):
-            captured_overrides.append(_kwargs.get("voice_overrides"))
+            overrides = _kwargs.get("voice_overrides")
+            captured_prompts.append(_prompt)
+            captured_overrides.append(dict(overrides) if overrides is not None else None)
+            chunk_voices, _ = parse_dialogue_turns(_prompt, voice_overrides=overrides)
+            resolved_chunk_voices.append(chunk_voices)
             pathlib.Path(out_wav).write_bytes(b"RIFF" + b"0" * 2500)
             return out_wav
 
@@ -734,7 +778,7 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
                 "A": {"voice": "Algenib", "profile": "Lead"},
                 "B": {"voice": "Puck", "profile": "Partner"},
             },
-            transcript="Narrator: Start.\nA: Hey.\nB: Hi.\nNarrator: End.",
+            transcript="Narrator: Start.\nA: Hey.\nC: Yo.\nNarrator: End.",
         )
         from qc_harness import AudioMetrics
 
@@ -764,9 +808,17 @@ Bennett: [tight] "Flattery won't get you free coffee, Officer."
         ):
             orchestrator.process_scene(scene)
 
-        self.assertGreaterEqual(len(captured_overrides), 2)
+        self.assertEqual(len(captured_overrides), 2)
         self.assertIsNotNone(captured_overrides[0])
-        self.assertEqual(captured_overrides[0]["Narrator"], captured_overrides[1]["Narrator"])
+        self.assertIsNot(captured_overrides[0], captured_overrides[1])
+        self.assertIsNot(resolved_chunk_voices[0], resolved_chunk_voices[1])
+        self.assertEqual(resolved_chunk_voices[0]["Narrator"], "am_adam")
+        self.assertEqual(resolved_chunk_voices[1]["Narrator"], "am_adam")
+        self.assertNotEqual(resolved_chunk_voices[1]["C"], resolved_chunk_voices[1]["Narrator"])
+
+        # Confirm chunk 2 would drift without scene-level voice_overrides
+        unpinned_chunk2_voices, _ = parse_dialogue_turns(captured_prompts[1])
+        self.assertNotEqual(unpinned_chunk2_voices["Narrator"], resolved_chunk_voices[0]["Narrator"])
 
 
 if __name__ == "__main__":

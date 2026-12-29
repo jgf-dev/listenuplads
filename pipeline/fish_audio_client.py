@@ -76,14 +76,14 @@ class FishAudioClient:
         except (ImportError, ValueError):
             from local_neural_tts import extract_clean_spoken_text
 
-        clean_text = (
-            extract_clean_spoken_text(
-                text,
-                known_speakers=known_speakers,
-                require_transcript_context=True,
-            )
-            or text
+        clean_text = extract_clean_spoken_text(
+            text,
+            known_speakers=known_speakers,
+            require_transcript_context=True,
         )
+        if not clean_text:
+            logger.info("Skipping Fish Audio synthesis: no spoken text remaining after stripping metadata/cues.")
+            return b""
         chosen_model = model or self.default_model
         endpoint = f"{self.base_url}/tts"
 

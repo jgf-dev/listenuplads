@@ -208,7 +208,7 @@ class AudioPipelineOrchestrator:
         scene_dir: pathlib.Path,
         previous_interaction_id: Optional[str] = None,
         voice_overrides: Optional[Dict[str, str]] = None,
-    ) -> Tuple[str, Optional[str]]:
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Renders an individual audio chunk using the selected provider."""
         part_wav = str(scene_dir / f"part_{part_idx:02d}.wav")
 
@@ -227,13 +227,15 @@ class AudioPipelineOrchestrator:
 
         elif provider == "fish_audio" and self.fish_audio.api_key:
             logger.info("Synthesizing chunk %d with Fish Audio...", part_idx)
-            self.fish_audio.synthesize(
+            audio_bytes = self.fish_audio.synthesize(
                 text=chunk_transcript,
                 output_path=part_wav,
                 reference_id=self._first_fish_audio_ref(scene),
                 audio_format="wav",
                 known_speakers=list(scene.characters.keys()),
             )
+            if not audio_bytes:
+                return None, None
             return part_wav, None
 
         logger.info("Local neural TTS generation for chunk %d (provider: %s)...", part_idx, provider)
@@ -311,7 +313,8 @@ class AudioPipelineOrchestrator:
                 previous_interaction_id=prev_id,
                 voice_overrides=scene_voice_overrides,
             )
-            raw_parts.append(part_file)
+            if part_file:
+                raw_parts.append(part_file)
 
         # 4. Stitch parts together & Master to -16 LUFS
         stitched_wav = str(scene_dir / f"{scene.scene_id}_stitched_master.wav")
