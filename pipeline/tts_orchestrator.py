@@ -31,8 +31,6 @@ try:
     from .fish_audio_client import FishAudioClient
     from .gemini_tts_client import GeminiTTSClient
     from .mastering import (
-        layer_ambience_bed,
-        master_single_track,
         mix_soundtrack_and_sfx,
         stitch_parts,
     )
@@ -42,8 +40,6 @@ except (ImportError, ValueError):
     from fish_audio_client import FishAudioClient
     from gemini_tts_client import GeminiTTSClient
     from mastering import (
-        layer_ambience_bed,
-        master_single_track,
         mix_soundtrack_and_sfx,
         stitch_parts,
     )
@@ -117,7 +113,17 @@ class AudioPipelineOrchestrator:
         self, transcript: str, max_speakers: int = 2, max_chars: int = 1800
     ) -> List[str]:
         """Splits transcript into chunks adhering to the max 2-voice limit and character threshold."""
-        lines = [line.strip() for line in transcript.strip().split("\n") if line.strip()]
+        try:
+            from .local_neural_tts import FORBIDDEN_METADATA_SPEAKERS, isolate_transcript_section
+        except (ImportError, ValueError):
+            from local_neural_tts import FORBIDDEN_METADATA_SPEAKERS, isolate_transcript_section
+
+        body = isolate_transcript_section(transcript)
+        lines = [
+            line.strip()
+            for line in body.split("\n")
+            if line.strip() and not line.strip().startswith("#")
+        ]
         chunks: List[List[str]] = []
         current_chunk: List[str] = []
         current_speakers: set = set()
@@ -127,7 +133,10 @@ class AudioPipelineOrchestrator:
             # Detect speaker prefix
             speaker = None
             if ":" in line:
-                speaker = line.split(":", 1)[0].strip()
+                cand = line.split(":", 1)[0].strip()
+                if cand.lower() in FORBIDDEN_METADATA_SPEAKERS:
+                    continue
+                speaker = cand
             elif line.startswith("[") and "]" in line:
                 speaker = line[1:line.index("]")].strip()
 
@@ -152,6 +161,44 @@ class AudioPipelineOrchestrator:
 
         return ["\n".join(c) for c in chunks]
 
+    @staticmethod
+    def _build_gemini_prompt(scene: SceneSpec, chunk_transcript: str) -> str:
+        if "# SYSTEM PREAMBLE" in chunk_transcript:
+            return chunk_transcript
+        char_lines = [
+            f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
+            for name, info in scene.characters.items()
+        ]
+        return (
+            "# SYSTEM PREAMBLE: Synthesize speech ONLY for the transcripts under the #### TRANSCRIPT headers. "
+            "Do NOT read aloud the section titles, scene descriptions, actor names, or director notes.\n\n"
+            f"# AUDIO PROFILE: {scene.title}\n\n"
+            f"### THE SCENE: {scene.setting}\n\n"
+            f"### DIRECTOR'S NOTES\n"
+            f"Style:\n{chr(10).join(char_lines)}\nPace: Natural, intimate\n\n"
+            f"#### TRANSCRIPT\n{chunk_transcript}\n"
+        )
+
+    @staticmethod
+    def _first_fish_audio_ref(scene: SceneSpec) -> Optional[str]:
+        for char_info in scene.characters.values():
+            ref_id = char_info.get("fish_audio_ref_id")
+            if ref_id:
+                return ref_id
+        return None
+
+    @staticmethod
+    def _build_local_prompt(scene: SceneSpec, transcript_body: str) -> str:
+        char_lines = [
+            f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
+            for name, info in scene.characters.items()
+        ]
+        return (
+            f"# AUDIO PROFILE: {scene.title}\n"
+            f"### DIRECTOR'S NOTES\nStyle:\n{chr(10).join(char_lines)}\n"
+            f"#### TRANSCRIPT\n{transcript_body}\n"
+        )
+
     def render_part(
         self,
         part_idx: int,
@@ -160,30 +207,14 @@ class AudioPipelineOrchestrator:
         provider: str,
         scene_dir: pathlib.Path,
         previous_interaction_id: Optional[str] = None,
-    ) -> Tuple[str, Optional[str]]:
+        voice_overrides: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Renders an individual audio chunk using the selected provider."""
         part_wav = str(scene_dir / f"part_{part_idx:02d}.wav")
-        next_interaction_id = None
 
         if provider == "gemini_tts" and getattr(self.gemini_tts, "_client", None):
             logger.info("Synthesizing chunk %d with Gemini TTS...", part_idx)
-            if "# SYSTEM PREAMBLE" not in chunk_transcript:
-                char_lines = [
-                    f"- {name} (Voice: {info.get('voice', 'Algenib')}): {info.get('profile', 'Grounded')}"
-                    for name, info in scene.characters.items()
-                ]
-                prompt_content = (
-                    "# SYSTEM PREAMBLE: Synthesize speech ONLY for the transcripts under the #### TRANSCRIPT headers. "
-                    "Do NOT read aloud the section titles, scene descriptions, actor names, or director notes.\n\n"
-                    f"# AUDIO PROFILE: {scene.title}\n\n"
-                    f"### THE SCENE: {scene.setting}\n\n"
-                    f"### DIRECTOR'S NOTES\n"
-                    f"Style:\n{chr(10).join(char_lines)}\nPace: Natural, intimate\n\n"
-                    f"#### TRANSCRIPT\n{chunk_transcript}\n"
-                )
-            else:
-                prompt_content = chunk_transcript
-
+            prompt_content = self._build_gemini_prompt(scene, chunk_transcript)
             try:
                 _, next_interaction_id = self.gemini_tts.synthesize(
                     prompt_content=prompt_content,
@@ -196,38 +227,40 @@ class AudioPipelineOrchestrator:
 
         elif provider == "fish_audio" and self.fish_audio.api_key:
             logger.info("Synthesizing chunk %d with Fish Audio...", part_idx)
-            ref_id = None
-            for char_info in scene.characters.values():
-                ref_id = char_info.get("fish_audio_ref_id")
-                if ref_id:
-                    break
-            self.fish_audio.synthesize(
+            audio_bytes = self.fish_audio.synthesize(
                 text=chunk_transcript,
                 output_path=part_wav,
-                reference_id=ref_id,
+                reference_id=self._first_fish_audio_ref(scene),
                 audio_format="wav",
+                known_speakers=list(scene.characters.keys()),
             )
+            if not audio_bytes:
+                return None, None
             return part_wav, None
 
-        logger.info("Simulating / Local generation for chunk %d (provider: %s)...", part_idx, provider)
-        duration_sec = max(3.0, len(chunk_transcript.split()) * 0.45)
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"sine=frequency=220:duration={duration_sec}",
-            "-af",
-            "volume=-20dB,highpass=f=80",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            part_wav,
-        ]
-        import subprocess
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        logger.info("Local neural TTS generation for chunk %d (provider: %s)...", part_idx, provider)
+        try:
+            from .local_neural_tts import LocalTTSUnavailableError, synthesize_speech_local
+        except (ImportError, ValueError):
+            from local_neural_tts import LocalTTSUnavailableError, synthesize_speech_local
+
+        prompt_for_local = self._build_local_prompt(scene, chunk_transcript)
+        try:
+            if voice_overrides:
+                synthesize_speech_local(
+                    prompt_for_local,
+                    part_wav,
+                    prefer_fast=True,
+                    voice_overrides=voice_overrides,
+                )
+            else:
+                synthesize_speech_local(prompt_for_local, part_wav, prefer_fast=True)
+        except RuntimeError as exc:
+            raise LocalTTSUnavailableError(
+                f"Unable to synthesize scene '{scene.scene_id}' chunk {part_idx}: "
+                f"cloud provider '{provider}' is not configured and no local TTS engine "
+                "(Kokoro, Piper ONNX, or espeak-ng) is installed."
+            ) from exc
         return part_wav, None
 
     def process_scene(self, scene: SceneSpec) -> ProductionResult:
@@ -254,18 +287,34 @@ class AudioPipelineOrchestrator:
         provider = self.route_provider(scene)
         logger.info("Selected provider: %s (intimacy: %s)", provider, scene.intimacy_level)
 
-        # 2. Split transcript into 2-speaker chunks
+        # 2. Split transcript into 2-speaker chunks and lock scene-wide voice assignments
         chunks = self.split_transcript_by_speakers(scene.transcript)
         logger.info("Split transcript into %d chunk(s)", len(chunks))
+
+        scene_voice_overrides: Optional[Dict[str, str]] = None
+        if len(chunks) > 1:
+            try:
+                from .local_neural_tts import isolate_transcript_section, parse_dialogue_turns
+            except (ImportError, ValueError):
+                from local_neural_tts import isolate_transcript_section, parse_dialogue_turns
+            full_prompt = self._build_local_prompt(scene, isolate_transcript_section(scene.transcript))
+            scene_voice_overrides, _ = parse_dialogue_turns(full_prompt)
 
         # 3. Render parts with session continuity within the scene
         raw_parts = []
         prev_id = None
         for i, chunk in enumerate(chunks, 1):
             part_file, prev_id = self.render_part(
-                i, scene, chunk, provider, scene_dir, previous_interaction_id=prev_id
+                i,
+                scene,
+                chunk,
+                provider,
+                scene_dir,
+                previous_interaction_id=prev_id,
+                voice_overrides=scene_voice_overrides,
             )
-            raw_parts.append(part_file)
+            if part_file:
+                raw_parts.append(part_file)
 
         # 4. Stitch parts together & Master to -16 LUFS
         stitched_wav = str(scene_dir / f"{scene.scene_id}_stitched_master.wav")

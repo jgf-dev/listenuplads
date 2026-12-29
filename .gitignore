@@ -49,3 +49,5 @@ pipeline/artifacts/
 !.dev.vars.example
 .vitest/
 .cloudflare
+v3
+.cloudflare/types

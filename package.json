@@ -8,7 +8,8 @@
     "build": "tsc && vp build",
     "preview": "vp preview",
     "prepare": "vp config",
-    "deploy": "cf deploy"
+    "deploy": "cf deploy",
+    "seed:audio": "python3 pipeline/sync_public_audio.py"
   },
   "dependencies": {},
   "devDependencies": {
@@ -19,7 +20,8 @@
     "vite-plus": "1.5.0"
   },
   "overrides": {
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.0"
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.5.0",
+    "ws": "^8.23.0"
   },
   "engines": {
     "npm": ">=11.19.0"
