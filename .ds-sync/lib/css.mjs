@@ -6,6 +6,29 @@ import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSyn
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ls } from "./common.mjs";
 
+// ReDoS-safe CSS url(...) matcher: mutually exclusive quote/bare branches.
+const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi;
+
+// Copy a resolved font binary into `fontsOut` without overwriting distinct
+// files that share a basename. Identical bytes reuse the existing filename;
+// colliding distinct files receive `-2`, `-3`, ... suffixes before the ext.
+export function copyFontFile(realSrcPath, fontsOut, baseName = basename(realSrcPath)) {
+  const ext = extname(baseName);
+  const stem = baseName.slice(0, baseName.length - ext.length);
+  mkdirSync(fontsOut, { recursive: true });
+  const srcBytes = readFileSync(realSrcPath);
+  let name = baseName;
+  let dest = join(fontsOut, name);
+  let n = 2;
+  while (existsSync(dest)) {
+    if (readFileSync(dest).equals(srcBytes)) break;
+    name = `${stem}-${n++}${ext}`;
+    dest = join(fontsOut, name);
+  }
+  if (!existsSync(dest)) writeFileSync(dest, srcBytes);
+  return name;
+}
+
 // Parse @font-face blocks from `cssPath` -> resolve url() paths relative to
 // `srcDir` -> copy .woff2/.woff/.ttf/.otf to fonts/ -> return rewritten rules.
 // `roots` bounds the resolved path so a `url(../../etc/passwd)` can't escape -
@@ -36,36 +59,28 @@ export function extractFonts(cssPath, srcDir, { fontsOut, roots, urlMap }) {
   if (!existsSync(cssPath)) return [];
   const css = readFileSync(cssPath, "utf8");
   const rules = [];
-  for (const m of css.matchAll(/@font-face\s*\{([^}]+)\}/g)) {
+  for (const m of css.matchAll(/@font-face\s*\{([^}]+)\}/gi)) {
     const body = m[1];
     const fam = body.match(/font-family\s*:\s*['"]?([^;'"\n]+)['"]?/)?.[1]?.trim();
-    const urls = [...body.matchAll(/url\(\s*['"]?([^'")]+?\.(?:woff2?|ttf|otf))['"]?\s*\)/gi)].map(
-      (u) => u[1],
-    );
-    if (!fam || !urls.length) continue;
-    let rewritten = body;
-    for (const u of urls) {
-      if (/^(https?:|data:)/.test(u)) continue; // CDN / inline - leave as-is
-      const src = resolve(srcDir, u.replace(/^\.\//, ""));
+    if (!fam) continue;
+    let hasFontUrl = false;
+    const rewritten = body.replace(CSS_URL_RE, (full, dq, sq, bare) => {
+      const rawUrl = dq ?? sq ?? bare;
+      if (!rawUrl) return full;
+      const uClean = rawUrl.split(/[?#]/)[0];
+      if (!/\.(?:woff2?|ttf|otf)$/i.test(uClean)) return full;
+      hasFontUrl = true;
+      if (/^(?:https?:|data:)/i.test(rawUrl)) return full; // CDN / inline - leave as-is
+      const src = resolve(srcDir, uClean.replace(/^\.\//, ""));
       const real = realOf(src);
-      if (!real || !insideRoots(real)) continue;
-      const base = basename(src);
-      const ext = extname(base);
-      const stem = base.slice(0, base.length - ext.length);
-      mkdirSync(fontsOut, { recursive: true });
-      const srcBytes = readFileSync(real);
-      let name = base;
-      let dest = join(fontsOut, name);
-      let n = 2;
-      while (existsSync(dest)) {
-        if (readFileSync(dest).equals(srcBytes)) break;
-        name = `${stem}-${n++}${ext}`;
-        dest = join(fontsOut, name);
-      }
-      if (!existsSync(dest)) writeFileSync(dest, srcBytes);
-      urlMap?.set(u, name);
-      rewritten = rewritten.split(u).join(`./${name}`);
-    }
+      if (!real || !insideRoots(real)) return full;
+      const name = copyFontFile(real, fontsOut, basename(src));
+      urlMap?.set(rawUrl, name);
+      if (uClean !== rawUrl && !urlMap?.has(uClean)) urlMap?.set(uClean, name);
+      const q = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+      return `url(${q}./${name}${q})`;
+    });
+    if (!hasFontUrl) continue;
     rules.push(`@font-face{${rewritten}}`);
   }
   return rules;
@@ -136,21 +151,24 @@ export function rewriteBundleFontFaces({ out, bundleCss, urlMap }) {
   let dropped = 0,
     rewrote = 0;
   const next = css.replace(/@font-face\s*\{[^}]*\}/gi, (block) => {
-    let b = block;
-    for (const m of block.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)) {
-      const u = m[1];
-      if (/^(?:https?:|data:|\.\/fonts\/)/.test(u)) continue;
+    let blockRewrote = 0;
+    const b = block.replace(CSS_URL_RE, (full, dq, sq, bare) => {
+      const u = dq ?? sq ?? bare;
+      if (!u || /^(?:https?:|data:|\.\/fonts\/)/i.test(u)) return full;
       const uClean = u.split(/[?#]/)[0];
       const name = urlMap?.get(u) ?? urlMap?.get(uClean) ?? basename(uClean);
-      if (existsSync(join(out, "fonts", name))) {
-        b = b.split(u).join(`./fonts/${name}`);
-        rewrote++;
+      if (name && name !== "." && name !== ".." && existsSync(join(out, "fonts", name))) {
+        blockRewrote++;
+        const q = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+        return `url(${q}./fonts/${name}${q})`;
       }
-    }
+      return full;
+    });
     if (/url\(\s*['"]?(?!['"]|https?:|data:|\.\/fonts\/)/i.test(b)) {
       dropped++;
       return "/* @ds-font-face-dropped: unresolvable src */";
     }
+    rewrote += blockRewrote;
     return b;
   });
   if (rewrote || dropped) {

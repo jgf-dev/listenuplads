@@ -117,7 +117,14 @@ export function serveDir(root) {
       res.statusCode = 404;
       return res.end();
     }
-    const body = readFileSync(target);
+    let body;
+    try {
+      body = readFileSync(target);
+    } catch (err) {
+      res.statusCode =
+        err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "EISDIR" ? 404 : 500;
+      return res.end();
+    }
     res.setHeader("Content-Type", MIME[extname(target)] ?? "application/octet-stream");
     res.end(body);
   });

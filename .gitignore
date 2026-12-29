@@ -49,5 +49,8 @@ pipeline/artifacts/
 !.dev.vars.example
 .vitest/
 .cloudflare
+
+# Local AI tool config
+.commandcode/
 v3
 .cloudflare/types

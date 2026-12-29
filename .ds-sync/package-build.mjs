@@ -83,7 +83,8 @@ const {
   stampHeader,
   tsconfigPathsPlugin,
 } = await loadLib("bundle");
-const { copyTokens, extractFonts, rewriteBundleFontFaces, writeStylesCss } = await loadLib("css");
+const { copyFontFile, copyTokens, extractFonts, rewriteBundleFontFaces, writeStylesCss } =
+  await loadLib("css");
 const {
   exportedNames,
   findTypesRoot,
@@ -543,7 +544,11 @@ const fontRules = [
     urlMap: bundleFontUrlMap,
   }),
   ...(explicitCss
-    ? extractFonts(explicitCss, dirname(explicitCss), { fontsOut, roots: PKG_DIR })
+    ? extractFonts(explicitCss, dirname(explicitCss), {
+        fontsOut,
+        roots: PKG_DIR,
+        urlMap: bundleFontUrlMap,
+      })
     : []),
 ];
 // cfg.extraFonts: explicit paths (package-relative; may point outside the
@@ -564,10 +569,15 @@ for (const rel of (typeof cfg.extraFonts === "string" ? [cfg.extraFonts] : cfg.e
   if (/\.css$/i.test(p)) {
     fontRules.push(...extractFonts(pReal, dirname(pReal), { fontsOut, roots: workspaceRoot }));
   } else if (/\.(woff2?|ttf|otf)$/i.test(p)) {
-    mkdirSync(fontsOut, { recursive: true });
-    cpSync(pReal, join(fontsOut, basename(p)));
+    let copiedName = basename(p);
+    if (copyFontFile) {
+      copiedName = copyFontFile(pReal, fontsOut, copiedName);
+    } else {
+      mkdirSync(fontsOut, { recursive: true });
+      cpSync(pReal, join(fontsOut, copiedName));
+    }
     console.error(
-      `  extraFonts: copied ${basename(p)} \u2014 add a matching @font-face (e.g. an extraFonts .css) to use it`,
+      `  extraFonts: copied ${copiedName} \u2014 add a matching @font-face (e.g. an extraFonts .css) to use it`,
     );
   } else {
     console.error(`  ! extraFonts: ${rel} isn't a .css or font file \u2014 skipped`);
