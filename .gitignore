@@ -52,3 +52,5 @@ pipeline/artifacts/
 
 # Local AI tool config
 .commandcode/
+v3
+.cloudflare/types
