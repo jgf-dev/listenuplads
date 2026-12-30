@@ -30,4 +30,4 @@ release. Add a tool name to select part of the graph. For example, run
 
 <!--VITE PLUS END-->
 
-Deployment: cf deplpoy
+Deployment: cf deploy
